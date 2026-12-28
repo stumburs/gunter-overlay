@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
@@ -21,12 +22,18 @@ const (
 	checksumAssetName = "checksums.txt"
 )
 
+type ChangelogEntry struct {
+	Version string `json:"version"`
+	Notes   string `json:"notes"`
+}
+
 type UpdateInfo struct {
 	CurrentVersion  string
 	LatestVersion   string
 	UpdateAvailable bool
 	ReleaseURL      string
 	ReleaseNotes    string
+	NewReleases     []ChangelogEntry
 	AssetName       string
 	AssetURL        string
 	AssetSize       int64
@@ -50,54 +57,111 @@ type githubAsset struct {
 }
 
 func checkForUpdate(ctx context.Context, currentVersion string) (*UpdateInfo, error) {
-	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", githubOwner, githubRepo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	releases, err := fetchReleases(ctx, currentVersion)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "gunter-overlay/"+strings.TrimPrefix(currentVersion, "v"))
+	return buildUpdateInfo(releases, currentVersion)
+}
 
+func fetchReleases(ctx context.Context, currentVersion string) ([]githubRelease, error) {
+	const perPage = 100
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("could not reach GitHub: %w", err)
-	}
-	defer resp.Body.Close()
+	var all []githubRelease
 
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("no releases found at github.com/%s/%s", githubOwner, githubRepo)
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		msg := strings.TrimSpace(string(body))
-		if msg == "" {
-			msg = resp.Status
+	for page := 1; page <= 5; page++ {
+		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases?per_page=%d&page=%d",
+			githubOwner, githubRepo, perPage, page)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("GitHub API returned %d: %s", resp.StatusCode, msg)
-	}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "gunter-overlay/"+strings.TrimPrefix(currentVersion, "v"))
 
-	var rel githubRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("invalid GitHub release response: %w", err)
-	}
-	if rel.Draft || rel.Prerelease {
-		return nil, errors.New("latest GitHub release is a draft or prerelease")
-	}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("could not reach GitHub: %w", err)
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("no releases found at github.com/%s/%s", githubOwner, githubRepo)
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			msg := strings.TrimSpace(string(body))
+			if msg == "" {
+				msg = resp.Status
+			}
+			return nil, fmt.Errorf("GitHub API returned %d: %s", resp.StatusCode, msg)
+		}
 
-	cmp, err := compareSemver(rel.TagName, currentVersion)
+		var pageReleases []githubRelease
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&pageReleases)
+		_ = resp.Body.Close()
+		if decodeErr != nil {
+			return nil, fmt.Errorf("invalid GitHub release response: %w", decodeErr)
+		}
+
+		all = append(all, pageReleases...)
+		if len(pageReleases) < perPage {
+			break
+		}
+	}
+	return all, nil
+}
+
+func buildUpdateInfo(releases []githubRelease, currentVersion string) (*UpdateInfo, error) {
+	currentVer, err := parseSemver(currentVersion)
 	if err != nil {
-		return nil, fmt.Errorf("cannot compare versions (latest %q, current %q): %w", rel.TagName, currentVersion, err)
+		return nil, fmt.Errorf("invalid current app version %q: %w", currentVersion, err)
 	}
 
-	info := &UpdateInfo{
-		CurrentVersion:  currentVersion,
-		LatestVersion:   rel.TagName,
-		UpdateAvailable: cmp > 0,
-		ReleaseURL:      rel.HTMLURL,
-		ReleaseNotes:    rel.Body,
+	type parsedRelease struct {
+		rel githubRelease
+		ver semver
 	}
-	for _, asset := range rel.Assets {
+	var stable []parsedRelease
+	for _, rel := range releases {
+		if rel.Draft || rel.Prerelease {
+			continue
+		}
+		ver, err := parseSemver(rel.TagName)
+		if err != nil {
+			continue // ignore tags that are not semver releases
+		}
+		stable = append(stable, parsedRelease{rel: rel, ver: ver})
+	}
+	if len(stable) == 0 {
+		return nil, fmt.Errorf("no published releases found at github.com/%s/%s", githubOwner, githubRepo)
+	}
+
+	sort.SliceStable(stable, func(i, j int) bool {
+		return stable[i].ver.compare(stable[j].ver) > 0
+	})
+
+	latest := stable[0].rel
+	info := &UpdateInfo{
+		CurrentVersion: currentVersion,
+		LatestVersion:  latest.TagName,
+		ReleaseURL:     latest.HTMLURL,
+		ReleaseNotes:   strings.TrimSpace(latest.Body),
+	}
+
+	// Collect every stable release newer than the running version, newest
+	// first, so the changelog can show all intermediate versions.
+	for _, item := range stable {
+		if item.ver.compare(currentVer) > 0 {
+			info.NewReleases = append(info.NewReleases, ChangelogEntry{
+				Version: item.rel.TagName,
+				Notes:   strings.TrimSpace(item.rel.Body),
+			})
+		}
+	}
+	info.UpdateAvailable = len(info.NewReleases) > 0
+
+	for _, asset := range latest.Assets {
 		switch {
 		case strings.EqualFold(asset.Name, releaseAssetName):
 			info.AssetName = asset.Name

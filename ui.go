@@ -133,6 +133,17 @@ func (a *App) Run() {
 	// Load saved values into fields
 	a.loadSettingsFields()
 
+	// If the app was just updated, show the new release's changelog once the
+	// main window is visible.
+	if pending := takePendingChangelog(version); pending != nil {
+		go func() {
+			time.Sleep(600 * time.Millisecond)
+			fyne.Do(func() {
+				a.showChangelogDialog(pending)
+			})
+		}()
+	}
+
 	a.mainWindow.ShowAndRun()
 }
 
@@ -536,8 +547,15 @@ func (a *App) startUpdate() {
 						a.updateBtn.Enable()
 						return
 					}
+					if err := savePendingChangelog(info.LatestVersion, info.NewReleases); err != nil {
+						_ = os.Remove(path)
+						a.updateStatusLbl.SetText("Update failed: " + err.Error())
+						a.updateBtn.Enable()
+						return
+					}
 					if err := launchUpdateHelper(path, exePath); err != nil {
 						_ = os.Remove(path)
+						_ = os.Remove(pendingChangelogPath())
 						a.updateStatusLbl.SetText("Update failed: " + err.Error())
 						a.updateBtn.Enable()
 						dialog.ShowError(fmt.Errorf("failed to start updater: %w", err), a.mainWindow)
