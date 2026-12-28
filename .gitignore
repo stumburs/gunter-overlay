@@ -1,0 +1,23 @@
+# Build output
+/build/
+*.exe
+*.zip
+
+# Generated Windows resource objects (rebuilt by build.ps1)
+/rsrc_windows_*.syso
+
+# Local runtime data and credentials
+/data/
+/config.json
+/saved_images.json
+
+# Logs
+*.log
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
