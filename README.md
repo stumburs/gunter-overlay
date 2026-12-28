@@ -31,11 +31,40 @@ and writes the outputs to the ignored `build/` folder:
 - `build/gunter-overlay.exe`
 - `build/gunter-overlay.zip`
 
-To run a quick development build without the Windows resources:
+To embed a specific version (used by releases):
+
+```powershell
+.\build.ps1 -Version v0.1.0
+```
+
+Without a `-Version` argument, the app reports `0.1.0-dev`. To run a quick
+development build without the Windows resources:
 
 ```powershell
 go build -o build/gunter-overlay.exe .
 ```
+
+## Updates and releases
+
+The **Check for Update** tab checks the latest release of
+[github.com/stumburs/gunter-overlay](https://github.com/stumburs/gunter-overlay).
+It compares the running version with the release tag using semver. When a newer
+release is available, it shows both versions; the update button downloads
+`gunter-overlay.exe`, verifies it against the release's `checksums.txt`, asks
+for confirmation, then replaces the executable and relaunches the app.
+
+Releases are built and published by
+`.github/workflows/release.yml`. To cut a release from a clean working tree:
+
+```powershell
+.\release.ps1 patch   # or: minor, major
+```
+
+The script computes the next semver tag from the latest `vX.Y.Z` tag, runs the
+tests, and pushes the tag. The workflow then builds the app with the tag's
+version, generates `checksums.txt`, and creates the GitHub Release with the
+executable and zip attached. You can also run the **Release** workflow manually
+from the GitHub Actions tab and choose `patch`, `minor`, or `major`.
 
 ## Run
 
@@ -55,11 +84,13 @@ to live. On first start the app creates `data/config.json` and
 
 ## Repository layout
 
-- `*.go` – application source (`ui.go`, `auth.go`, `twitch.go`, `overlay.go`, `config.go`)
+- `*.go` – application source (`ui.go`, `auth.go`, `twitch.go`, `overlay.go`, `config.go`, update/version code)
 - `icon.png` – icon embedded into the app at build time
 - `winres/` – Windows icon and version resource definitions
 - `assets/` – sample overlay images
-- `build.ps1` – local build script
+- `build.ps1` – local build script (outputs to `build/`)
+- `release.ps1` – semver tag and release helper
+- `.github/workflows/release.yml` – builds and publishes GitHub Releases
 - `build/` – build output (ignored by git)
 - `data/` – local config and saved state, including Twitch tokens (ignored by git)
 

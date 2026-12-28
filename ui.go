@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -70,6 +71,16 @@ type App struct {
 	sizeMinLbl         *widget.Label
 	sizeMaxLbl         *widget.Label
 
+	// Update widgets
+	updateStatusLbl   *widget.Label
+	updateCurrentLbl  *widget.Label
+	updateLatestLbl   *widget.Label
+	updateBtn         *widget.Button
+	updateCheckBtn    *widget.Button
+	updateInfo        *UpdateInfo
+	updateChecking    bool
+	updateDownloading bool
+
 	ctx    context.Context
 	cancel context.CancelFunc
 }
@@ -98,13 +109,20 @@ func (a *App) Run() {
 	a.overlay.SetOnCountChanged(a.onImageCountChanged)
 	a.overlay.SetOnPreviewCountChanged(a.onPreviewCountChanged)
 
+	updatesTab := container.NewTabItem("Check for Update", a.buildUpdateTab())
 	tabs := container.NewAppTabs(
 		container.NewTabItem("Settings", a.buildSettingsTab()),
 		container.NewTabItem("Auth & Status", a.buildAuthTab()),
 		container.NewTabItem("Preview", a.buildPreviewTab()),
 		container.NewTabItem("Log", a.buildLogTab()),
+		updatesTab,
 	)
 	tabs.SetTabLocation(container.TabLocationTop)
+	tabs.OnSelected = func(tab *container.TabItem) {
+		if tab == updatesTab {
+			a.checkForUpdates()
+		}
+	}
 
 	a.mainWindow.SetContent(tabs)
 	a.mainWindow.SetOnClosed(func() {
@@ -366,6 +384,188 @@ func (a *App) buildPreviewTab() fyne.CanvasObject {
 	)
 
 	return container.NewVScroll(content)
+}
+
+func (a *App) buildUpdateTab() fyne.CanvasObject {
+	a.updateStatusLbl = widget.NewLabel("Open this tab to check for updates.")
+	a.updateStatusLbl.Wrapping = fyne.TextWrapWord
+
+	a.updateCurrentLbl = widget.NewLabel("Current version: " + displayVersion(version))
+	a.updateLatestLbl = widget.NewLabel("")
+	a.updateLatestLbl.Wrapping = fyne.TextWrapWord
+
+	a.updateBtn = widget.NewButton("Download & Install Update", func() {
+		a.startUpdate()
+	})
+	a.updateBtn.Disable()
+
+	a.updateCheckBtn = widget.NewButton("Check Again", func() {
+		a.checkForUpdates()
+	})
+
+	content := container.NewVBox(
+		widget.NewLabel("Check for Update"),
+		widget.NewLabel("Checks the latest GitHub release of github.com/"+githubOwner+"/"+githubRepo+"."),
+		widget.NewSeparator(),
+		a.updateStatusLbl,
+		a.updateCurrentLbl,
+		a.updateLatestLbl,
+		widget.NewSeparator(),
+		container.NewGridWithColumns(2, a.updateBtn, a.updateCheckBtn),
+	)
+
+	return container.NewVScroll(content)
+}
+
+func displayVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "unknown"
+	}
+	if strings.HasPrefix(v, "v") || strings.HasPrefix(v, "V") {
+		return v
+	}
+	return "v" + v
+}
+
+func (a *App) checkForUpdates() {
+	if a.updateChecking || a.updateDownloading {
+		return
+	}
+	a.updateChecking = true
+	a.updateInfo = nil
+	a.updateStatusLbl.SetText("Checking GitHub Releases for the latest version...")
+	a.updateCurrentLbl.SetText("Current version: " + displayVersion(version))
+	a.updateLatestLbl.SetText("")
+	a.updateBtn.SetText("Download & Install Update")
+	a.updateBtn.Disable()
+	if a.updateCheckBtn != nil {
+		a.updateCheckBtn.Disable()
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+		defer cancel()
+		info, err := checkForUpdate(ctx, version)
+
+		fyne.Do(func() {
+			a.updateChecking = false
+			if a.updateCheckBtn != nil {
+				a.updateCheckBtn.Enable()
+			}
+			if err != nil {
+				a.updateStatusLbl.SetText("Update check failed: " + err.Error())
+				return
+			}
+
+			a.updateInfo = info
+			a.updateCurrentLbl.SetText("Current version: " + displayVersion(info.CurrentVersion))
+			a.updateLatestLbl.SetText("Latest version: " + displayVersion(info.LatestVersion))
+
+			if !info.UpdateAvailable {
+				a.updateStatusLbl.SetText("You are up to date.")
+				return
+			}
+			if info.AssetURL == "" {
+				a.updateStatusLbl.SetText("Update available, but the release does not include a downloadable Windows executable.")
+				return
+			}
+			a.updateStatusLbl.SetText("Update available!")
+			a.updateBtn.Enable()
+		})
+	}()
+}
+
+func (a *App) startUpdate() {
+	if a.updateDownloading || a.updateInfo == nil || !a.updateInfo.UpdateAvailable || a.updateInfo.AssetURL == "" {
+		return
+	}
+	info := *a.updateInfo
+	a.updateDownloading = true
+	a.updateBtn.Disable()
+	if a.updateCheckBtn != nil {
+		a.updateCheckBtn.Disable()
+	}
+	a.updateStatusLbl.SetText("Downloading " + displayVersion(info.LatestVersion) + "...")
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+
+		var lastProgress time.Time
+		path, err := downloadUpdate(ctx, &info, func(downloaded, total int64) {
+			if !lastProgress.IsZero() && time.Since(lastProgress) < 200*time.Millisecond {
+				return
+			}
+			lastProgress = time.Now()
+			msg := formatDownloadProgress(info.LatestVersion, downloaded, total)
+			fyne.Do(func() {
+				if a.updateDownloading {
+					a.updateStatusLbl.SetText(msg)
+				}
+			})
+		})
+
+		fyne.Do(func() {
+			a.updateDownloading = false
+			if a.updateCheckBtn != nil {
+				a.updateCheckBtn.Enable()
+			}
+			if err != nil {
+				a.updateStatusLbl.SetText("Update failed: " + err.Error())
+				a.updateBtn.Enable()
+				return
+			}
+
+			a.updateStatusLbl.SetText("Version " + displayVersion(info.LatestVersion) + " downloaded and verified.")
+			dialog.ShowConfirm(
+				"Update Ready",
+				fmt.Sprintf("Version %s has been downloaded.\n\nRestart now to install the update and reopen Gunter Overlay?", displayVersion(info.LatestVersion)),
+				func(restart bool) {
+					if !restart {
+						_ = os.Remove(path)
+						a.updateStatusLbl.SetText("Update cancelled.")
+						a.updateBtn.Enable()
+						return
+					}
+
+					exePath, err := os.Executable()
+					if err != nil {
+						_ = os.Remove(path)
+						a.updateStatusLbl.SetText("Update failed: " + err.Error())
+						a.updateBtn.Enable()
+						return
+					}
+					if err := launchUpdateHelper(path, exePath); err != nil {
+						_ = os.Remove(path)
+						a.updateStatusLbl.SetText("Update failed: " + err.Error())
+						a.updateBtn.Enable()
+						dialog.ShowError(fmt.Errorf("failed to start updater: %w", err), a.mainWindow)
+						return
+					}
+
+					a.updateStatusLbl.SetText("Installing update and restarting...")
+					a.updateBtn.Disable()
+					a.cancel()
+					a.fyneApp.Quit()
+				},
+				a.mainWindow,
+			)
+		})
+	}()
+}
+
+func formatDownloadProgress(version string, downloaded, total int64) string {
+	const mb = 1024 * 1024
+	if total > 0 {
+		pct := float64(downloaded) / float64(total) * 100
+		if pct > 100 {
+			pct = 100
+		}
+		return fmt.Sprintf("Downloading %s... %.0f%% (%.1f / %.1f MB)",
+			displayVersion(version), pct, float64(downloaded)/mb, float64(total)/mb)
+	}
+	return fmt.Sprintf("Downloading %s... %.1f MB", displayVersion(version), float64(downloaded)/mb)
 }
 
 func (a *App) buildLogTab() fyne.CanvasObject {
