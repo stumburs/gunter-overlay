@@ -119,7 +119,7 @@ func (a *App) Run() {
 }
 
 func (a *App) buildSettingsTab() fyne.CanvasObject {
-	a.clientIDEntry = widget.NewEntry()
+	a.clientIDEntry = widget.NewPasswordEntry()
 	a.clientIDEntry.SetPlaceHolder("Enter your Twitch Client ID")
 
 	noteLabel := widget.NewRichTextFromMarkdown(

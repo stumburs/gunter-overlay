@@ -36,9 +36,9 @@ const (
 )
 
 type AuthManager struct {
-	cfg           *Config
+	cfg            *Config
 	tokenExpiresAt time.Time
-	mu            sync.Mutex
+	mu             sync.Mutex
 
 	onStatusChange func(AuthStatus, string)
 	onUserCode     func(uri, code string)
@@ -133,6 +133,7 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
+			a.notifyStatus(AuthStatusIdle, "Authentication cancelled")
 			return ctx.Err()
 		case <-time.After(time.Duration(interval) * time.Second):
 		}
@@ -151,8 +152,12 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 
 		pollResp, err := pollClient.Do(pollReq)
 		if err != nil {
-			a.notifyStatus(AuthStatusError, "Poll request failed")
-			return err
+			if ctx.Err() != nil {
+				a.notifyStatus(AuthStatusIdle, "Authentication cancelled")
+				return ctx.Err()
+			}
+			// Transient network failure: keep polling until the code expires.
+			continue
 		}
 
 		pollBody, _ := io.ReadAll(pollResp.Body)
@@ -180,15 +185,24 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 		}
 
 		var errResp struct {
+			Status  int    `json:"status"`
 			Error   string `json:"error"`
 			Message string `json:"message"`
 		}
-		json.Unmarshal(pollBody, &errResp)
+		_ = json.Unmarshal(pollBody, &errResp)
 
-		switch errResp.Error {
+		// Twitch's device flow puts the error code in "message" (e.g.
+		// {"status":400,"message":"authorization_pending"}), while other
+		// endpoints use "error". Accept either.
+		errCode := strings.ToLower(strings.TrimSpace(errResp.Error))
+		if errCode == "" {
+			errCode = strings.ToLower(strings.TrimSpace(errResp.Message))
+		}
+
+		switch errCode {
 		case "authorization_pending":
 			continue
-		case "authorization_denied":
+		case "authorization_denied", "access_denied":
 			a.notifyStatus(AuthStatusError, "Authorization denied by user")
 			return fmt.Errorf("authorization denied by user")
 		case "expired_token":
@@ -197,12 +211,15 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 		case "slow_down":
 			interval += 5
 		default:
-			detail := errResp.Error
-			if errResp.Message != "" {
-				detail = errResp.Error + ": " + errResp.Message
+			detail := errResp.Message
+			if detail == "" {
+				detail = errResp.Error
 			}
 			if detail == "" {
-				detail = string(pollBody)
+				detail = strings.TrimSpace(string(pollBody))
+			}
+			if detail == "" {
+				detail = "unknown error"
 			}
 			a.notifyStatus(AuthStatusError, "Unexpected error: "+detail)
 			return fmt.Errorf("unexpected error during device auth (HTTP %d): %s", pollResp.StatusCode, detail)
