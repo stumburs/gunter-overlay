@@ -330,6 +330,7 @@ func (o *OverlayServer) BroadcastRedeem(userName string) {
 		"type":  "redeem",
 		"user":  userName,
 		"image": img,
+		"rev":   time.Now().UnixNano(),
 	})
 }
 
@@ -659,6 +660,7 @@ func (o *OverlayServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		loadMsg, _ := json.Marshal(map[string]interface{}{
 			"type":   "load",
 			"images": o.savedImages,
+			"rev":    time.Now().UnixNano(),
 		})
 		fmt.Fprintf(w, "data: %s\n\n", loadMsg)
 		flusher.Flush()
@@ -670,6 +672,7 @@ func (o *OverlayServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		previewLoadMsg, _ := json.Marshal(map[string]interface{}{
 			"type":   "preview-load",
 			"images": o.previewImages,
+			"rev":    time.Now().UnixNano(),
 		})
 		fmt.Fprintf(w, "data: %s\n\n", previewLoadMsg)
 		flusher.Flush()
@@ -822,9 +825,11 @@ const overlayHTML = `<!DOCTYPE html>
             const msg = JSON.parse(event.data);
             if (msg.type === 'load') {
                 clearContainer(container);
-                msg.images.forEach(data => addInstance(container, data, false));
+                aspectCache.clear();
+                const rev = msg.rev || '';
+                msg.images.forEach(data => addInstance(container, data, false, rev));
             } else if (msg.type === 'redeem') {
-                addInstance(container, msg.image, true);
+                addInstance(container, msg.image, true, msg.rev || '');
             } else if (msg.type === 'clear') {
                 clearContainer(container);
             } else if (msg.type === 'saved-redraw') {
@@ -838,7 +843,8 @@ const overlayHTML = `<!DOCTYPE html>
                 clearContainer(previewContainer);
             } else if (msg.type === 'preview-load') {
                 clearContainer(previewContainer);
-                msg.images.forEach(data => addInstance(previewContainer, data, false));
+                const rev = msg.rev || '';
+                msg.images.forEach(data => addInstance(previewContainer, data, false, rev));
             } else if (msg.type === 'preview-redraw') {
                 clearContainer(previewContainer);
                 msg.images.forEach(data => addInstance(previewContainer, data, false));
