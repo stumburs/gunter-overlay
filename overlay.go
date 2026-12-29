@@ -334,6 +334,33 @@ func (o *OverlayServer) BroadcastRedeem(userName string) {
 	})
 }
 
+// AddManualImage spawns a new image using the same random placement, size,
+// and rotation logic as a Twitch redeem.
+func (o *OverlayServer) AddManualImage() {
+	o.BroadcastRedeem("")
+}
+
+// RemoveLatestSavedImage removes the most recently added image, whether it was
+// spawned manually or by a channel point redeem.
+func (o *OverlayServer) RemoveLatestSavedImage() bool {
+	o.savedImagesMu.Lock()
+	if len(o.savedImages) == 0 {
+		o.savedImagesMu.Unlock()
+		return false
+	}
+	o.savedImages = o.savedImages[:len(o.savedImages)-1]
+	data, _ := json.MarshalIndent(o.savedImages, "", "  ")
+	count := len(o.savedImages)
+	o.savedImagesMu.Unlock()
+
+	_ = os.WriteFile(o.savedImagesFile, data, 0644)
+	if o.onCountChanged != nil {
+		o.onCountChanged(count)
+	}
+	o.redrawSavedImages()
+	return true
+}
+
 func (o *OverlayServer) computePreviewImageData(scale float64) SavedImage {
 	vw := float64(o.cfg.OverlayWidth)
 	vh := float64(o.cfg.OverlayHeight)

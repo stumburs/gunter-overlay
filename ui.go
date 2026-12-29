@@ -54,6 +54,10 @@ type App struct {
 	signOutBtn      *widget.Button
 	copyCodeBtn     *widget.Button
 
+	// Gunters widgets
+	guntersCountLbl  *widget.Label
+	guntersStatusLbl *widget.Label
+
 	// Custom Users widgets
 	customUserList      *fyne.Container
 	customUsernameEntry *widget.Entry
@@ -122,6 +126,7 @@ func (a *App) Run() {
 		container.NewTabItem("Settings", a.buildSettingsTab()),
 		container.NewTabItem("Auth & Status", a.buildAuthTab()),
 		container.NewTabItem("Preview", a.buildPreviewTab()),
+		container.NewTabItem("Gunters", a.buildGuntersTab()),
 		container.NewTabItem("Custom Users", a.buildCustomUsersTab()),
 		container.NewTabItem("Log", a.buildLogTab()),
 		updatesTab,
@@ -604,6 +609,34 @@ func formatDownloadProgress(version string, downloaded, total int64) string {
 	return fmt.Sprintf("Downloading %s... %.1f MB", displayVersion(version), float64(downloaded)/mb)
 }
 
+func (a *App) buildGuntersTab() fyne.CanvasObject {
+	a.guntersCountLbl = widget.NewLabel(fmt.Sprintf("Images on screen: %d", a.overlay.SavedImageCount()))
+	a.guntersStatusLbl = widget.NewLabel("")
+
+	addBtn := widget.NewButton("Add Gunter", func() {
+		a.overlay.AddManualImage()
+		a.guntersStatusLbl.SetText("Added a new image.")
+	})
+
+	removeBtn := widget.NewButton("Remove Latest Gunter", func() {
+		if a.overlay.RemoveLatestSavedImage() {
+			a.guntersStatusLbl.SetText("Removed the latest image.")
+		} else {
+			a.guntersStatusLbl.SetText("No images to remove.")
+		}
+	})
+
+	content := container.NewVBox(
+		widget.NewLabel("Gunters"),
+		widget.NewSeparator(),
+		a.guntersCountLbl,
+		container.NewGridWithColumns(2, addBtn, removeBtn),
+		a.guntersStatusLbl,
+	)
+
+	return container.NewVScroll(content)
+}
+
 func (a *App) buildLogTab() fyne.CanvasObject {
 	a.logMessages = []string{}
 
@@ -792,7 +825,12 @@ func (a *App) onEventSubStatus(status string) {
 
 func (a *App) onImageCountChanged(count int) {
 	fyne.Do(func() {
-		a.imageCountLbl.SetText(fmt.Sprintf("Images on screen: %d", count))
+		if a.imageCountLbl != nil {
+			a.imageCountLbl.SetText(fmt.Sprintf("Images on screen: %d", count))
+		}
+		if a.guntersCountLbl != nil {
+			a.guntersCountLbl.SetText(fmt.Sprintf("Images on screen: %d", count))
+		}
 	})
 }
 
