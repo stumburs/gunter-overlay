@@ -93,10 +93,11 @@ type App struct {
 	updateChecking    bool
 	updateDownloading bool
 
-	mainTabs      *container.AppTabs
-	statusTabItem *container.TabItem
-	authLevel     statusLevel
-	eventsubLevel statusLevel
+	mainTabs       *container.AppTabs
+	statusTabItem  *container.TabItem
+	updatesTabItem *container.TabItem
+	authLevel      statusLevel
+	eventsubLevel  statusLevel
 
 	eventsubMu      sync.Mutex
 	eventsubCancel  context.CancelFunc
@@ -134,7 +135,8 @@ func (a *App) Run() {
 	a.overlay.SetOnCountChanged(a.onImageCountChanged)
 	a.overlay.SetOnPreviewCountChanged(a.onPreviewCountChanged)
 
-	updatesTab := container.NewTabItem("Check for Update", a.buildUpdateTab())
+	updatesTab := container.NewTabItem("Check for Updates", a.buildUpdateTab())
+	a.updatesTabItem = updatesTab
 	statusTab := container.NewTabItem("Auth & Status", a.buildAuthTab())
 	a.statusTabItem = statusTab
 	tabs := container.NewAppTabs(
@@ -176,6 +178,14 @@ func (a *App) Run() {
 		time.Sleep(800 * time.Millisecond)
 		fyne.Do(func() {
 			a.updateStatusIndicator()
+		})
+	}()
+
+	// Check for updates in the background after startup.
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		fyne.Do(func() {
+			a.checkForUpdates()
 		})
 	}()
 
@@ -440,7 +450,7 @@ func (a *App) buildUpdateTab() fyne.CanvasObject {
 	})
 
 	content := container.NewVBox(
-		widget.NewLabel("Check for Update"),
+		widget.NewLabel("Check for Updates"),
 		widget.NewLabel("Checks the latest GitHub release of github.com/"+githubOwner+"/"+githubRepo+"."),
 		widget.NewSeparator(),
 		a.updateStatusLbl,
@@ -462,6 +472,28 @@ func displayVersion(v string) string {
 		return v
 	}
 	return "v" + v
+}
+
+func (a *App) setUpdateTabAvailable(available bool) {
+	tab := a.updatesTabItem
+	if tab == nil {
+		return
+	}
+
+	text := "Check for Updates"
+	var icon fyne.Resource
+	if available {
+		text = "Update Available!"
+		icon = statusIcons[statusGreen]
+	}
+	if tab.Text == text && tab.Icon == icon {
+		return
+	}
+	tab.Text = text
+	tab.Icon = icon
+	if a.mainTabs != nil {
+		a.mainTabs.Refresh()
+	}
 }
 
 func (a *App) checkForUpdates() {
@@ -490,6 +522,7 @@ func (a *App) checkForUpdates() {
 				a.updateCheckBtn.Enable()
 			}
 			if err != nil {
+				a.setUpdateTabAvailable(false)
 				a.updateStatusLbl.SetText("Update check failed: " + err.Error())
 				return
 			}
@@ -499,9 +532,11 @@ func (a *App) checkForUpdates() {
 			a.updateLatestLbl.SetText("Latest version: " + displayVersion(info.LatestVersion))
 
 			if !info.UpdateAvailable {
+				a.setUpdateTabAvailable(false)
 				a.updateStatusLbl.SetText("You are up to date.")
 				return
 			}
+			a.setUpdateTabAvailable(true)
 			if info.AssetURL == "" {
 				a.updateStatusLbl.SetText("Update available, but the release does not include a downloadable Windows executable.")
 				return
