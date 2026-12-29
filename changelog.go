@@ -34,6 +34,7 @@ func savePendingChangelog(version string, releases []ChangelogEntry) error {
 		entries = append(entries, ChangelogEntry{
 			Version: ver,
 			Notes:   strings.TrimSpace(release.Notes),
+			Commits: normalizeCommitMessages(release.Commits),
 		})
 	}
 
@@ -77,8 +78,26 @@ func takePendingChangelog(currentVersion string) *pendingChangelog {
 	for i := range pending.Releases {
 		pending.Releases[i].Version = strings.TrimSpace(pending.Releases[i].Version)
 		pending.Releases[i].Notes = strings.TrimSpace(pending.Releases[i].Notes)
+		pending.Releases[i].Commits = normalizeCommitMessages(pending.Releases[i].Commits)
 	}
 	return &pending
+}
+
+func normalizeCommitMessages(commits []string) []string {
+	if len(commits) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(commits))
+	for _, commit := range commits {
+		commit = strings.TrimSpace(commit)
+		if commit != "" {
+			out = append(out, commit)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (a *App) showChangelogDialog(pending *pendingChangelog) {
@@ -102,9 +121,21 @@ func (a *App) showChangelogDialog(pending *pendingChangelog) {
 		)
 		sections.Add(header)
 
+		commits := normalizeCommitMessages(release.Commits)
+		if len(commits) > 0 {
+			commitList := container.NewVBox()
+			for _, commit := range commits {
+				line := widget.NewLabel("• " + commit)
+				line.Wrapping = fyne.TextWrapWord
+				commitList.Add(line)
+			}
+			sections.Add(commitList)
+			continue
+		}
+
 		notes := strings.TrimSpace(release.Notes)
 		if notes == "" {
-			notes = "No release notes were provided for this release."
+			notes = "No commit messages or release notes were provided for this release."
 		}
 		notesLabel := widget.NewLabel(notes)
 		notesLabel.Wrapping = fyne.TextWrapWord

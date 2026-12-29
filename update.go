@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -23,8 +24,9 @@ const (
 )
 
 type ChangelogEntry struct {
-	Version string `json:"version"`
-	Notes   string `json:"notes"`
+	Version string   `json:"version"`
+	Notes   string   `json:"notes,omitempty"`
+	Commits []string `json:"commits,omitempty"`
 }
 
 type UpdateInfo struct {
@@ -61,7 +63,12 @@ func checkForUpdate(ctx context.Context, currentVersion string) (*UpdateInfo, er
 	if err != nil {
 		return nil, err
 	}
-	return buildUpdateInfo(releases, currentVersion)
+	info, err := buildUpdateInfo(releases, currentVersion)
+	if err != nil {
+		return nil, err
+	}
+	populateCommitChangelog(ctx, releases, info, currentVersion)
+	return info, nil
 }
 
 func fetchReleases(ctx context.Context, currentVersion string) ([]githubRelease, error) {
@@ -112,17 +119,13 @@ func fetchReleases(ctx context.Context, currentVersion string) ([]githubRelease,
 	return all, nil
 }
 
-func buildUpdateInfo(releases []githubRelease, currentVersion string) (*UpdateInfo, error) {
-	currentVer, err := parseSemver(currentVersion)
-	if err != nil {
-		return nil, fmt.Errorf("invalid current app version %q: %w", currentVersion, err)
-	}
+type parsedStableRelease struct {
+	rel githubRelease
+	ver semver
+}
 
-	type parsedRelease struct {
-		rel githubRelease
-		ver semver
-	}
-	var stable []parsedRelease
+func stableReleasesDesc(releases []githubRelease) []parsedStableRelease {
+	var stable []parsedStableRelease
 	for _, rel := range releases {
 		if rel.Draft || rel.Prerelease {
 			continue
@@ -131,15 +134,24 @@ func buildUpdateInfo(releases []githubRelease, currentVersion string) (*UpdateIn
 		if err != nil {
 			continue // ignore tags that are not semver releases
 		}
-		stable = append(stable, parsedRelease{rel: rel, ver: ver})
+		stable = append(stable, parsedStableRelease{rel: rel, ver: ver})
 	}
-	if len(stable) == 0 {
-		return nil, fmt.Errorf("no published releases found at github.com/%s/%s", githubOwner, githubRepo)
-	}
-
 	sort.SliceStable(stable, func(i, j int) bool {
 		return stable[i].ver.compare(stable[j].ver) > 0
 	})
+	return stable
+}
+
+func buildUpdateInfo(releases []githubRelease, currentVersion string) (*UpdateInfo, error) {
+	currentVer, err := parseSemver(currentVersion)
+	if err != nil {
+		return nil, fmt.Errorf("invalid current app version %q: %w", currentVersion, err)
+	}
+
+	stable := stableReleasesDesc(releases)
+	if len(stable) == 0 {
+		return nil, fmt.Errorf("no published releases found at github.com/%s/%s", githubOwner, githubRepo)
+	}
 
 	latest := stable[0].rel
 	info := &UpdateInfo{
@@ -172,6 +184,80 @@ func buildUpdateInfo(releases []githubRelease, currentVersion string) (*UpdateIn
 		}
 	}
 	return info, nil
+}
+
+func populateCommitChangelog(ctx context.Context, releases []githubRelease, info *UpdateInfo, userAgentVersion string) {
+	if info == nil || len(info.NewReleases) == 0 {
+		return
+	}
+
+	stable := stableReleasesDesc(releases)
+	previousTag := make(map[string]string, len(stable))
+	for i, item := range stable {
+		if i+1 < len(stable) {
+			previousTag[item.rel.TagName] = stable[i+1].rel.TagName
+		}
+	}
+
+	for i := range info.NewReleases {
+		entry := &info.NewReleases[i]
+		base := previousTag[entry.Version]
+		if base == "" {
+			continue
+		}
+		commits, err := fetchCompareCommits(ctx, base, entry.Version, userAgentVersion)
+		if err != nil {
+			continue
+		}
+		entry.Commits = commits
+	}
+}
+
+type githubCompareResponse struct {
+	Commits []struct {
+		Commit struct {
+			Message string `json:"message"`
+		} `json:"commit"`
+	} `json:"commits"`
+}
+
+func fetchCompareCommits(ctx context.Context, base, head, userAgentVersion string) ([]string, error) {
+	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/compare/%s...%s",
+		githubOwner, githubRepo, url.PathEscape(base), url.PathEscape(head))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "gunter-overlay/"+strings.TrimPrefix(userAgentVersion, "v"))
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub compare API returned %s", resp.Status)
+	}
+
+	var compare githubCompareResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&compare); err != nil {
+		return nil, err
+	}
+
+	commits := make([]string, 0, len(compare.Commits))
+	for _, entry := range compare.Commits {
+		message := strings.TrimSpace(entry.Commit.Message)
+		if idx := strings.IndexByte(message, '\n'); idx >= 0 {
+			message = message[:idx]
+		}
+		message = strings.TrimSpace(message)
+		if message != "" {
+			commits = append(commits, message)
+		}
+	}
+	return commits, nil
 }
 
 func downloadUpdate(ctx context.Context, info *UpdateInfo, progress func(downloaded, total int64)) (string, error) {

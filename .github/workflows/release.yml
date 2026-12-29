@@ -102,6 +102,22 @@ jobs:
           }
           $lines | Set-Content -Path checksums.txt -Encoding ascii
 
+      - name: Generate release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $prev = git tag --list 'v*' --sort=-version:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
+          if ($prev) {
+              $commits = git log --pretty=format:"- %s" "$prev..HEAD"
+          } else {
+              $commits = git log --pretty=format:"- %s" HEAD
+          }
+          if (-not $commits) {
+              $commits = "- No commit messages found"
+          }
+          $content = @("## Changes", "", $commits) -join "`n"
+          Set-Content -Path build/release-notes.md -Value $content -Encoding utf8NoBOM
+
       - name: Publish GitHub Release
         shell: pwsh
         env:
@@ -113,13 +129,14 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
               gh release upload $tag @files --clobber
+              gh release edit $tag --notes-file build/release-notes.md
               exit 0
           }
 
           $tagExists = git ls-remote --tags origin "refs/tags/$tag"
           if ($tagExists) {
-              gh release create $tag @files --title "Gunter Overlay $tag" --generate-notes
+              gh release create $tag @files --title "Gunter Overlay $tag" --notes-file build/release-notes.md
           } else {
-              gh release create $tag @files --target "$env:GITHUB_SHA" --title "Gunter Overlay $tag" --generate-notes
+              gh release create $tag @files --target "$env:GITHUB_SHA" --title "Gunter Overlay $tag" --notes-file build/release-notes.md
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
