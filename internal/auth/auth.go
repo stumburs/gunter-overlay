@@ -1,4 +1,4 @@
-package main
+package auth
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gunter-overlay/internal/config"
 )
 
 type DeviceAuthResponse struct {
@@ -26,36 +28,36 @@ type TokenResponse struct {
 	ExpiresIn    int    `json:"expires_in"`
 }
 
-type AuthStatus int
+type Status int
 
 const (
-	AuthStatusIdle AuthStatus = iota
-	AuthStatusAuthenticating
-	AuthStatusAuthenticated
-	AuthStatusError
+	StatusIdle Status = iota
+	StatusAuthenticating
+	StatusAuthenticated
+	StatusError
 )
 
-type AuthManager struct {
-	cfg            *Config
+type Manager struct {
+	cfg            *config.Config
 	tokenExpiresAt time.Time
 	mu             sync.Mutex
 
-	onStatusChange func(AuthStatus, string)
+	onStatusChange func(Status, string)
 	onUserCode     func(uri, code string)
 }
 
-func NewAuthManager(cfg *Config) *AuthManager {
-	return &AuthManager{cfg: cfg}
+func NewManager(cfg *config.Config) *Manager {
+	return &Manager{cfg: cfg}
 }
 
-func (a *AuthManager) SetCallbacks(onStatus func(AuthStatus, string), onCode func(uri, code string)) {
+func (a *Manager) SetCallbacks(onStatus func(Status, string), onCode func(uri, code string)) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.onStatusChange = onStatus
 	a.onUserCode = onCode
 }
 
-func (a *AuthManager) notifyStatus(status AuthStatus, msg string) {
+func (a *Manager) notifyStatus(status Status, msg string) {
 	a.mu.Lock()
 	cb := a.onStatusChange
 	a.mu.Unlock()
@@ -64,7 +66,7 @@ func (a *AuthManager) notifyStatus(status AuthStatus, msg string) {
 	}
 }
 
-func (a *AuthManager) notifyUserCode(uri, code string) {
+func (a *Manager) notifyUserCode(uri, code string) {
 	a.mu.Lock()
 	cb := a.onUserCode
 	a.mu.Unlock()
@@ -73,19 +75,19 @@ func (a *AuthManager) notifyUserCode(uri, code string) {
 	}
 }
 
-func (a *AuthManager) IsAuthenticated() bool {
+func (a *Manager) IsAuthenticated() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.cfg.AccessToken != ""
 }
 
-func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
+func (a *Manager) RunDeviceAuthFlow(ctx context.Context) error {
 	if a.cfg.ClientID == "" {
-		a.notifyStatus(AuthStatusError, "Client ID is required")
+		a.notifyStatus(StatusError, "Client ID is required")
 		return fmt.Errorf("client ID is required")
 	}
 
-	a.notifyStatus(AuthStatusAuthenticating, "Requesting device code...")
+	a.notifyStatus(StatusAuthenticating, "Requesting device code...")
 
 	data := url.Values{}
 	data.Set("client_id", a.cfg.ClientID)
@@ -93,7 +95,7 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://id.twitch.tv/oauth2/device", strings.NewReader(data.Encode()))
 	if err != nil {
-		a.notifyStatus(AuthStatusError, "Failed to create request")
+		a.notifyStatus(StatusError, "Failed to create request")
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -101,7 +103,7 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		a.notifyStatus(AuthStatusError, "Failed to request device code")
+		a.notifyStatus(StatusError, "Failed to request device code")
 		return err
 	}
 	defer resp.Body.Close()
@@ -109,18 +111,18 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
 		msg := fmt.Sprintf("Device auth request failed (%d)", resp.StatusCode)
-		a.notifyStatus(AuthStatusError, msg)
+		a.notifyStatus(StatusError, msg)
 		return fmt.Errorf("%s: %s", msg, string(body))
 	}
 
 	var deviceResp DeviceAuthResponse
 	if err := json.Unmarshal(body, &deviceResp); err != nil {
-		a.notifyStatus(AuthStatusError, "Failed to parse device code response")
+		a.notifyStatus(StatusError, "Failed to parse device code response")
 		return err
 	}
 
 	a.notifyUserCode(deviceResp.VerificationURI, deviceResp.UserCode)
-	a.notifyStatus(AuthStatusAuthenticating, "Waiting for authorization...")
+	a.notifyStatus(StatusAuthenticating, "Waiting for authorization...")
 
 	interval := deviceResp.Interval
 	if interval < 5 {
@@ -133,7 +135,7 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
-			a.notifyStatus(AuthStatusIdle, "Authentication cancelled")
+			a.notifyStatus(StatusIdle, "Authentication cancelled")
 			return ctx.Err()
 		case <-time.After(time.Duration(interval) * time.Second):
 		}
@@ -145,7 +147,7 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 
 		pollReq, err := http.NewRequestWithContext(ctx, "POST", "https://id.twitch.tv/oauth2/token", strings.NewReader(pollData.Encode()))
 		if err != nil {
-			a.notifyStatus(AuthStatusError, "Failed to create poll request")
+			a.notifyStatus(StatusError, "Failed to create poll request")
 			return err
 		}
 		pollReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -153,7 +155,7 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 		pollResp, err := pollClient.Do(pollReq)
 		if err != nil {
 			if ctx.Err() != nil {
-				a.notifyStatus(AuthStatusIdle, "Authentication cancelled")
+				a.notifyStatus(StatusIdle, "Authentication cancelled")
 				return ctx.Err()
 			}
 			// Transient network failure: keep polling until the code expires.
@@ -166,7 +168,7 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 		if pollResp.StatusCode == 200 {
 			var tokenResp TokenResponse
 			if err := json.Unmarshal(pollBody, &tokenResp); err != nil {
-				a.notifyStatus(AuthStatusError, "Failed to parse token response")
+				a.notifyStatus(StatusError, "Failed to parse token response")
 				return err
 			}
 
@@ -176,10 +178,10 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 			a.tokenExpiresAt = time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
 			a.mu.Unlock()
 
-			if err := saveConfig(*a.cfg); err != nil {
-				a.notifyStatus(AuthStatusError, "Authenticated but failed to save config")
+			if err := config.Save(*a.cfg); err != nil {
+				a.notifyStatus(StatusError, "Authenticated but failed to save config")
 			} else {
-				a.notifyStatus(AuthStatusAuthenticated, "Authenticated successfully!")
+				a.notifyStatus(StatusAuthenticated, "Authenticated successfully!")
 			}
 			return nil
 		}
@@ -203,10 +205,10 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 		case "authorization_pending":
 			continue
 		case "authorization_denied", "access_denied":
-			a.notifyStatus(AuthStatusError, "Authorization denied by user")
+			a.notifyStatus(StatusError, "Authorization denied by user")
 			return fmt.Errorf("authorization denied by user")
 		case "expired_token":
-			a.notifyStatus(AuthStatusError, "Device code expired, please try again")
+			a.notifyStatus(StatusError, "Device code expired, please try again")
 			return fmt.Errorf("device code expired")
 		case "slow_down":
 			interval += 5
@@ -221,16 +223,16 @@ func (a *AuthManager) RunDeviceAuthFlow(ctx context.Context) error {
 			if detail == "" {
 				detail = "unknown error"
 			}
-			a.notifyStatus(AuthStatusError, "Unexpected error: "+detail)
+			a.notifyStatus(StatusError, "Unexpected error: "+detail)
 			return fmt.Errorf("unexpected error during device auth (HTTP %d): %s", pollResp.StatusCode, detail)
 		}
 	}
 
-	a.notifyStatus(AuthStatusError, "Authentication timed out")
+	a.notifyStatus(StatusError, "Authentication timed out")
 	return fmt.Errorf("device auth timed out")
 }
 
-func (a *AuthManager) RefreshAccessToken(ctx context.Context) error {
+func (a *Manager) RefreshAccessToken(ctx context.Context) error {
 	a.mu.Lock()
 	clientID := a.cfg.ClientID
 	refreshToken := a.cfg.RefreshToken
@@ -274,10 +276,10 @@ func (a *AuthManager) RefreshAccessToken(ctx context.Context) error {
 	a.tokenExpiresAt = time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
 	a.mu.Unlock()
 
-	return saveConfig(*a.cfg)
+	return config.Save(*a.cfg)
 }
 
-func (a *AuthManager) EnsureToken(ctx context.Context) error {
+func (a *Manager) EnsureToken(ctx context.Context) error {
 	a.mu.Lock()
 	expiresAt := a.tokenExpiresAt
 	accessToken := a.cfg.AccessToken
@@ -294,15 +296,15 @@ func (a *AuthManager) EnsureToken(ctx context.Context) error {
 	return a.RefreshAccessToken(ctx)
 }
 
-func (a *AuthManager) SignOut() {
+func (a *Manager) SignOut() {
 	a.mu.Lock()
 	a.cfg.AccessToken = ""
 	a.cfg.RefreshToken = ""
 	a.tokenExpiresAt = time.Time{}
-	_ = saveConfig(*a.cfg)
+	_ = config.Save(*a.cfg)
 	cb := a.onStatusChange
 	a.mu.Unlock()
 	if cb != nil {
-		cb(AuthStatusIdle, "Signed out")
+		cb(StatusIdle, "Signed out")
 	}
 }

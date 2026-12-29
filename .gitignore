@@ -4,7 +4,7 @@
 *.zip
 
 # Generated Windows resource objects (rebuilt by build.ps1)
-/rsrc_windows_*.syso
+rsrc_windows_*.syso
 
 # Local runtime data and credentials
 /data/

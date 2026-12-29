@@ -1,4 +1,4 @@
-package main
+package updater
 
 import (
 	"fmt"
@@ -12,9 +12,9 @@ import (
 
 const updateHelperArg = "--apply-update"
 
-// handleUpdateHelper runs the detached updater helper mode. It returns true if
+// HandleUpdateHelper runs the detached updater helper mode. It returns true if
 // this process was started to apply an update and should exit after handling it.
-func handleUpdateHelper(args []string) bool {
+func HandleUpdateHelper(args []string) bool {
 	if len(args) != 4 || args[0] != updateHelperArg {
 		return false
 	}
@@ -36,10 +36,10 @@ func handleUpdateHelper(args []string) bool {
 	return true
 }
 
-// launchUpdateHelper copies the running executable to a temporary helper file,
+// LaunchUpdateHelper copies the running executable to a temporary helper file,
 // starts it in helper mode, and lets it wait for this process to exit before
 // replacing the executable and relaunching it.
-func launchUpdateHelper(newPath, targetPath string) error {
+func LaunchUpdateHelper(newPath, targetPath string) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -117,7 +117,7 @@ func replaceExecutable(staged, target string) error {
 	}
 
 	// If another instance is still holding the old executable, removal can
-	// fail; cleanupStaleUpdaters will remove it on a later launch.
+	// fail; CleanupStaleUpdaters will remove it on a later launch.
 	_ = os.Remove(backup)
 	return nil
 }
@@ -145,7 +145,7 @@ func copyFile(src, dst string) error {
 	return nil
 }
 
-func cleanupStaleUpdaters() {
+func CleanupStaleUpdaters() {
 	patterns := []string{
 		filepath.Join(os.TempDir(), "gunter-overlay-updater-*.exe"),
 		filepath.Join(os.TempDir(), "gunter-overlay-update-*.exe"),

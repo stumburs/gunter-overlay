@@ -39,7 +39,7 @@ Without a `-Version` argument, the app reports `0.1.0-dev`. To run a quick
 development build without the Windows resources:
 
 ```powershell
-go build -o build/gunter-overlay.exe .
+go build -o build/gunter-overlay.exe ./cmd/gunter-overlay
 ```
 
 ## Updates and releases

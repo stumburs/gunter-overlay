@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 
 try {
     # Generate Windows icon/version resource objects for go build.
-    $winresArgs = @('make', '--in', 'winres/winres.json', '--out', 'rsrc')
+    $winresArgs = @('make', '--in', 'winres/winres.json', '--out', 'cmd/gunter-overlay/rsrc')
     if ($Version -and ($Version -match '^v?\d+\.\d+\.\d+$')) {
         $numericVersion = $Version.TrimStart('v')
         $winresArgs += @('--product-version', $numericVersion, '--file-version', $numericVersion)
@@ -24,16 +24,16 @@ try {
 
     $ldflags = '-H=windowsgui -s -w'
     if ($Version) {
-        $ldflags += " -X main.version=$Version"
+        $ldflags += " -X gunter-overlay/internal/version.Version=$Version"
     }
 
     $exePath = Join-Path $buildDir 'gunter-overlay.exe'
-    go build -trimpath -ldflags "$ldflags" -o $exePath .
+    go build -trimpath -ldflags "$ldflags" -o $exePath ./cmd/gunter-overlay
     if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 
     Compress-Archive -Path $exePath -DestinationPath (Join-Path $buildDir 'gunter-overlay.zip') -Force
 } finally {
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $PSScriptRoot 'rsrc_windows_*.syso')
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $PSScriptRoot 'cmd\gunter-overlay\rsrc_windows_*.syso')
 }
 
 $label = if ($Version) { " ($Version)" } else { '' }

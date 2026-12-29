@@ -1,13 +1,17 @@
 package main
 
-import "os"
+import (
+	"os"
+
+	"gunter-overlay/internal/ui"
+	"gunter-overlay/internal/updater"
+)
 
 func main() {
-	if handleUpdateHelper(os.Args[1:]) {
+	if updater.HandleUpdateHelper(os.Args[1:]) {
 		return
 	}
-	cleanupStaleUpdaters()
+	updater.CleanupStaleUpdaters()
 
-	app := NewApp()
-	app.Run()
+	ui.New().Run()
 }

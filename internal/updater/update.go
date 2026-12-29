@@ -1,4 +1,4 @@
-package main
+package updater
 
 import (
 	"context"
@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	githubOwner       = "stumburs"
-	githubRepo        = "gunter-overlay"
+	GitHubOwner       = "stumburs"
+	GitHubRepo        = "gunter-overlay"
 	releaseAssetName  = "gunter-overlay.exe"
 	checksumAssetName = "checksums.txt"
 )
@@ -58,7 +58,7 @@ type githubAsset struct {
 	Size               int64  `json:"size"`
 }
 
-func checkForUpdate(ctx context.Context, currentVersion string) (*UpdateInfo, error) {
+func CheckForUpdate(ctx context.Context, currentVersion string) (*UpdateInfo, error) {
 	releases, err := fetchReleases(ctx, currentVersion)
 	if err != nil {
 		return nil, err
@@ -78,7 +78,7 @@ func fetchReleases(ctx context.Context, currentVersion string) ([]githubRelease,
 
 	for page := 1; page <= 5; page++ {
 		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases?per_page=%d&page=%d",
-			githubOwner, githubRepo, perPage, page)
+			GitHubOwner, GitHubRepo, perPage, page)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return nil, err
@@ -92,7 +92,7 @@ func fetchReleases(ctx context.Context, currentVersion string) ([]githubRelease,
 		}
 		if resp.StatusCode == http.StatusNotFound {
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("no releases found at github.com/%s/%s", githubOwner, githubRepo)
+			return nil, fmt.Errorf("no releases found at github.com/%s/%s", GitHubOwner, GitHubRepo)
 		}
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -150,7 +150,7 @@ func buildUpdateInfo(releases []githubRelease, currentVersion string) (*UpdateIn
 
 	stable := stableReleasesDesc(releases)
 	if len(stable) == 0 {
-		return nil, fmt.Errorf("no published releases found at github.com/%s/%s", githubOwner, githubRepo)
+		return nil, fmt.Errorf("no published releases found at github.com/%s/%s", GitHubOwner, GitHubRepo)
 	}
 
 	latest := stable[0].rel
@@ -223,7 +223,7 @@ type githubCompareResponse struct {
 
 func fetchCompareCommits(ctx context.Context, base, head, userAgentVersion string) ([]string, error) {
 	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/compare/%s...%s",
-		githubOwner, githubRepo, url.PathEscape(base), url.PathEscape(head))
+		GitHubOwner, GitHubRepo, url.PathEscape(base), url.PathEscape(head))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -260,7 +260,7 @@ func fetchCompareCommits(ctx context.Context, base, head, userAgentVersion strin
 	return commits, nil
 }
 
-func downloadUpdate(ctx context.Context, info *UpdateInfo, progress func(downloaded, total int64)) (string, error) {
+func DownloadUpdate(ctx context.Context, info *UpdateInfo, progress func(downloaded, total int64)) (string, error) {
 	if info.AssetURL == "" {
 		return "", errors.New("release has no downloadable Windows executable")
 	}

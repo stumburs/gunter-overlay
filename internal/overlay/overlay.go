@@ -1,4 +1,4 @@
-package main
+package overlay
 
 import (
 	"context"
@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gunter-overlay/internal/config"
 )
 
 type SavedImage struct {
@@ -29,8 +31,8 @@ type CustomUser struct {
 	Enabled   bool   `json:"enabled"`
 }
 
-type OverlayServer struct {
-	cfg                   *Config
+type Server struct {
+	cfg                   *config.Config
 	savedImages           []SavedImage
 	savedImagesMu         sync.Mutex
 	previewImages         []SavedImage
@@ -51,8 +53,8 @@ type OverlayServer struct {
 	onPreviewCountChanged func(int)
 }
 
-func NewOverlayServer(cfg *Config) *OverlayServer {
-	o := &OverlayServer{
+func New(cfg *config.Config) *Server {
+	o := &Server{
 		cfg:             cfg,
 		sseClients:      make(map[chan []byte]bool),
 		savedImagesFile: "data/saved_images.json",
@@ -62,23 +64,23 @@ func NewOverlayServer(cfg *Config) *OverlayServer {
 	return o
 }
 
-func (o *OverlayServer) SetOnLog(fn func(string)) {
+func (o *Server) SetOnLog(fn func(string)) {
 	o.onLog = fn
 }
 
-func (o *OverlayServer) SetOnClear(fn func()) {
+func (o *Server) SetOnClear(fn func()) {
 	o.onClear = fn
 }
 
-func (o *OverlayServer) SetOnCountChanged(fn func(int)) {
+func (o *Server) SetOnCountChanged(fn func(int)) {
 	o.onCountChanged = fn
 }
 
-func (o *OverlayServer) SetOnPreviewCountChanged(fn func(int)) {
+func (o *Server) SetOnPreviewCountChanged(fn func(int)) {
 	o.onPreviewCountChanged = fn
 }
 
-func (o *OverlayServer) log(msg string) {
+func (o *Server) log(msg string) {
 	if o.onLog != nil {
 		o.onLog(msg)
 	} else {
@@ -86,7 +88,7 @@ func (o *OverlayServer) log(msg string) {
 	}
 }
 
-func (o *OverlayServer) loadCustomUsers() {
+func (o *Server) loadCustomUsers() {
 	data, err := os.ReadFile(o.customUsersFile)
 	if err != nil {
 		return
@@ -101,7 +103,7 @@ func (o *OverlayServer) loadCustomUsers() {
 	o.customUsersMu.Unlock()
 }
 
-func (o *OverlayServer) saveCustomUsers(users []CustomUser) error {
+func (o *Server) saveCustomUsers(users []CustomUser) error {
 	if err := os.MkdirAll("data", 0755); err != nil {
 		return err
 	}
@@ -112,7 +114,7 @@ func (o *OverlayServer) saveCustomUsers(users []CustomUser) error {
 	return os.WriteFile(o.customUsersFile, data, 0644)
 }
 
-func (o *OverlayServer) CustomUsers() []CustomUser {
+func (o *Server) CustomUsers() []CustomUser {
 	o.customUsersMu.RLock()
 	defer o.customUsersMu.RUnlock()
 	users := make([]CustomUser, len(o.customUsers))
@@ -120,7 +122,7 @@ func (o *OverlayServer) CustomUsers() []CustomUser {
 	return users
 }
 
-func (o *OverlayServer) updateCustomUsers(mutate func([]CustomUser) ([]CustomUser, error)) error {
+func (o *Server) updateCustomUsers(mutate func([]CustomUser) ([]CustomUser, error)) error {
 	o.customUsersMu.Lock()
 	updated, err := mutate(append([]CustomUser(nil), o.customUsers...))
 	if err != nil {
@@ -138,7 +140,7 @@ func (o *OverlayServer) updateCustomUsers(mutate func([]CustomUser) ([]CustomUse
 	return nil
 }
 
-func (o *OverlayServer) AddCustomUser(user CustomUser) error {
+func (o *Server) AddCustomUser(user CustomUser) error {
 	user.Username = strings.TrimSpace(user.Username)
 	user.ImageFile = strings.TrimSpace(user.ImageFile)
 	if user.Username == "" {
@@ -157,7 +159,7 @@ func (o *OverlayServer) AddCustomUser(user CustomUser) error {
 	})
 }
 
-func (o *OverlayServer) SetCustomUserEnabled(username string, enabled bool) error {
+func (o *Server) SetCustomUserEnabled(username string, enabled bool) error {
 	return o.updateCustomUsers(func(users []CustomUser) ([]CustomUser, error) {
 		for i := range users {
 			if strings.EqualFold(users[i].Username, username) {
@@ -169,7 +171,7 @@ func (o *OverlayServer) SetCustomUserEnabled(username string, enabled bool) erro
 	})
 }
 
-func (o *OverlayServer) RemoveCustomUser(username string) error {
+func (o *Server) RemoveCustomUser(username string) error {
 	return o.updateCustomUsers(func(users []CustomUser) ([]CustomUser, error) {
 		filtered := make([]CustomUser, 0, len(users))
 		found := false
@@ -189,7 +191,7 @@ func (o *OverlayServer) RemoveCustomUser(username string) error {
 
 // imageFileForUser returns the enabled custom image for a user, or the default
 // image when there is no enabled override or its file is unavailable.
-func (o *OverlayServer) imageFileForUser(username string) string {
+func (o *Server) imageFileForUser(username string) string {
 	if username != "" {
 		o.customUsersMu.RLock()
 		defer o.customUsersMu.RUnlock()
@@ -205,7 +207,7 @@ func (o *OverlayServer) imageFileForUser(username string) string {
 	return o.cfg.ImageFile
 }
 
-func (o *OverlayServer) redrawSavedImages() {
+func (o *Server) redrawSavedImages() {
 	o.savedImagesMu.Lock()
 	images := make([]SavedImage, len(o.savedImages))
 	copy(images, o.savedImages)
@@ -218,7 +220,7 @@ func (o *OverlayServer) redrawSavedImages() {
 	})
 }
 
-func (o *OverlayServer) loadSavedImages() {
+func (o *Server) loadSavedImages() {
 	os.MkdirAll("data", 0644)
 	data, err := os.ReadFile(o.savedImagesFile)
 	if err != nil {
@@ -230,7 +232,7 @@ func (o *OverlayServer) loadSavedImages() {
 	json.Unmarshal(data, &o.savedImages)
 }
 
-func (o *OverlayServer) appendSavedImage(img SavedImage) {
+func (o *Server) appendSavedImage(img SavedImage) {
 	o.savedImagesMu.Lock()
 	o.savedImages = append(o.savedImages, img)
 	data, _ := json.MarshalIndent(o.savedImages, "", "  ")
@@ -252,7 +254,7 @@ func (o *OverlayServer) appendSavedImage(img SavedImage) {
 	}
 }
 
-func (o *OverlayServer) ClearSavedImages() {
+func (o *Server) ClearSavedImages() {
 	o.savedImagesMu.Lock()
 	o.savedImages = nil
 	o.savedImagesMu.Unlock()
@@ -262,13 +264,13 @@ func (o *OverlayServer) ClearSavedImages() {
 	}
 }
 
-func (o *OverlayServer) SavedImageCount() int {
+func (o *Server) SavedImageCount() int {
 	o.savedImagesMu.Lock()
 	defer o.savedImagesMu.Unlock()
 	return len(o.savedImages)
 }
 
-func (o *OverlayServer) computeImageData() SavedImage {
+func (o *Server) computeImageData() SavedImage {
 	vw := float64(o.cfg.OverlayWidth)
 	vh := float64(o.cfg.OverlayHeight)
 	if vw == 0 {
@@ -322,7 +324,7 @@ func (o *OverlayServer) computeImageData() SavedImage {
 	return SavedImage{X: x, Y: y, Size: size, Rotation: rotation}
 }
 
-func (o *OverlayServer) BroadcastRedeem(userName string) {
+func (o *Server) BroadcastRedeem(userName string) {
 	img := o.computeImageData()
 	img.User = userName
 	o.appendSavedImage(img)
@@ -336,13 +338,13 @@ func (o *OverlayServer) BroadcastRedeem(userName string) {
 
 // AddManualImage spawns a new image using the same random placement, size,
 // and rotation logic as a Twitch redeem.
-func (o *OverlayServer) AddManualImage() {
+func (o *Server) AddManualImage() {
 	o.BroadcastRedeem("")
 }
 
 // RemoveLatestSavedImage removes the most recently added image, whether it was
 // spawned manually or by a channel point redeem.
-func (o *OverlayServer) RemoveLatestSavedImage() bool {
+func (o *Server) RemoveLatestSavedImage() bool {
 	o.savedImagesMu.Lock()
 	if len(o.savedImages) == 0 {
 		o.savedImagesMu.Unlock()
@@ -361,7 +363,7 @@ func (o *OverlayServer) RemoveLatestSavedImage() bool {
 	return true
 }
 
-func (o *OverlayServer) computePreviewImageData(scale float64) SavedImage {
+func (o *Server) computePreviewImageData(scale float64) SavedImage {
 	vw := float64(o.cfg.OverlayWidth)
 	vh := float64(o.cfg.OverlayHeight)
 	if vw == 0 {
@@ -411,7 +413,7 @@ func (o *OverlayServer) computePreviewImageData(scale float64) SavedImage {
 	return SavedImage{X: x, Y: y, Size: size, Rotation: rotation}
 }
 
-func (o *OverlayServer) SetPreviewCount(targetCount int, scale float64) {
+func (o *Server) SetPreviewCount(targetCount int, scale float64) {
 	o.previewImagesMu.Lock()
 	current := len(o.previewImages)
 
@@ -447,7 +449,7 @@ func (o *OverlayServer) SetPreviewCount(targetCount int, scale float64) {
 	}
 }
 
-func (o *OverlayServer) RecalculatePreviewSizes() {
+func (o *Server) RecalculatePreviewSizes() {
 	o.previewImagesMu.Lock()
 	if len(o.previewImages) == 0 {
 		o.previewImagesMu.Unlock()
@@ -496,7 +498,7 @@ func (o *OverlayServer) RecalculatePreviewSizes() {
 	})
 }
 
-func (o *OverlayServer) RecalculateSavedSizes() {
+func (o *Server) RecalculateSavedSizes() {
 	o.savedImagesMu.Lock()
 	if len(o.savedImages) == 0 {
 		o.savedImagesMu.Unlock()
@@ -553,7 +555,7 @@ func (o *OverlayServer) RecalculateSavedSizes() {
 	})
 }
 
-func (o *OverlayServer) BroadcastClear() {
+func (o *Server) BroadcastClear() {
 	o.broadcastSSE(map[string]interface{}{
 		"type": "clear",
 	})
@@ -562,14 +564,14 @@ func (o *OverlayServer) BroadcastClear() {
 	}
 }
 
-func (o *OverlayServer) BroadcastPreviewMode(enabled bool) {
+func (o *Server) BroadcastPreviewMode(enabled bool) {
 	o.broadcastSSE(map[string]interface{}{
 		"type":    "preview-mode",
 		"enabled": enabled,
 	})
 }
 
-func (o *OverlayServer) Start() {
+func (o *Server) Start() {
 	for {
 		o.startMu.Lock()
 		port := o.cfg.Port
@@ -631,7 +633,7 @@ func (o *OverlayServer) Start() {
 	}
 }
 
-func (o *OverlayServer) serveOverlay(w http.ResponseWriter, r *http.Request) {
+func (o *Server) serveOverlay(w http.ResponseWriter, r *http.Request) {
 	width := o.cfg.OverlayWidth
 	height := o.cfg.OverlayHeight
 
@@ -646,7 +648,7 @@ func (o *OverlayServer) serveOverlay(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, overlayHTML, width, height)
 }
 
-func (o *OverlayServer) serveImage(w http.ResponseWriter, r *http.Request) {
+func (o *Server) serveImage(w http.ResponseWriter, r *http.Request) {
 	imageFile := o.imageFileForUser(r.URL.Query().Get("user"))
 
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -655,7 +657,7 @@ func (o *OverlayServer) serveImage(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, imageFile)
 }
 
-func (o *OverlayServer) handleSSE(w http.ResponseWriter, r *http.Request) {
+func (o *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported", http.StatusInternalServerError)
@@ -721,7 +723,7 @@ func (o *OverlayServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (o *OverlayServer) broadcastSSE(msg interface{}) {
+func (o *Server) broadcastSSE(msg interface{}) {
 	data, _ := json.Marshal(msg)
 	o.sseMu.Lock()
 	defer o.sseMu.Unlock()

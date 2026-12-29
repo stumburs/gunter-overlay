@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"fmt"
@@ -11,6 +11,8 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
+
+	"gunter-overlay/internal/overlay"
 )
 
 func (a *App) buildCustomUsersTab() fyne.CanvasObject {
@@ -89,7 +91,7 @@ func (a *App) addCustomUser() {
 		return
 	}
 
-	err = a.overlay.AddCustomUser(CustomUser{
+	err = a.overlay.AddCustomUser(overlay.CustomUser{
 		Username:  username,
 		ImageFile: imageFile,
 		Enabled:   a.customEnabledCheck.Checked,

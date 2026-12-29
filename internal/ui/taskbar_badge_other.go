@@ -1,5 +1,5 @@
 //go:build !windows
 
-package main
+package ui
 
 func setTaskbarBadge(_ statusLevel) {}

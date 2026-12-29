@@ -1,4 +1,4 @@
-package main
+package eventsub
 
 import (
 	"context"
@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"gunter-overlay/internal/auth"
+	"gunter-overlay/internal/config"
 )
 
 type UserResponse struct {
@@ -63,9 +66,9 @@ type ChannelPointsEvent struct {
 	} `json:"reward"`
 }
 
-type EventSubManager struct {
-	cfg            *Config
-	auth           *AuthManager
+type Manager struct {
+	cfg            *config.Config
+	auth           *auth.Manager
 	broadcasterID  string
 	subscriptionID string
 	mu             sync.Mutex
@@ -75,11 +78,11 @@ type EventSubManager struct {
 	onStatus func(string)
 }
 
-func NewEventSubManager(cfg *Config, auth *AuthManager) *EventSubManager {
-	return &EventSubManager{cfg: cfg, auth: auth}
+func New(cfg *config.Config, auth *auth.Manager) *Manager {
+	return &Manager{cfg: cfg, auth: auth}
 }
 
-func (e *EventSubManager) SetCallbacks(onLog func(string), onRedeem func(string, string), onStatus func(string)) {
+func (e *Manager) SetCallbacks(onLog func(string), onRedeem func(string, string), onStatus func(string)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.onLog = onLog
@@ -87,7 +90,7 @@ func (e *EventSubManager) SetCallbacks(onLog func(string), onRedeem func(string,
 	e.onStatus = onStatus
 }
 
-func (e *EventSubManager) log(msg string) {
+func (e *Manager) log(msg string) {
 	e.mu.Lock()
 	cb := e.onLog
 	e.mu.Unlock()
@@ -96,7 +99,7 @@ func (e *EventSubManager) log(msg string) {
 	}
 }
 
-func (e *EventSubManager) notifyRedeem(user, reward string) {
+func (e *Manager) notifyRedeem(user, reward string) {
 	e.mu.Lock()
 	cb := e.onRedeem
 	e.mu.Unlock()
@@ -105,7 +108,7 @@ func (e *EventSubManager) notifyRedeem(user, reward string) {
 	}
 }
 
-func (e *EventSubManager) notifyStatus(status string) {
+func (e *Manager) notifyStatus(status string) {
 	e.mu.Lock()
 	cb := e.onStatus
 	e.mu.Unlock()
@@ -114,7 +117,7 @@ func (e *EventSubManager) notifyStatus(status string) {
 	}
 }
 
-func (e *EventSubManager) GetBroadcasterID(ctx context.Context) (string, error) {
+func (e *Manager) GetBroadcasterID(ctx context.Context) (string, error) {
 	if err := e.auth.EnsureToken(ctx); err != nil {
 		return "", err
 	}
@@ -156,7 +159,7 @@ func (e *EventSubManager) GetBroadcasterID(ctx context.Context) (string, error) 
 	return userResp.Data[0].ID, nil
 }
 
-func (e *EventSubManager) CreateEventSubSubscription(ctx context.Context, sessionID string) error {
+func (e *Manager) CreateEventSubSubscription(ctx context.Context, sessionID string) error {
 	if err := e.auth.EnsureToken(ctx); err != nil {
 		return err
 	}
@@ -217,11 +220,11 @@ func (e *EventSubManager) CreateEventSubSubscription(ctx context.Context, sessio
 	return nil
 }
 
-func (e *EventSubManager) CleanupSubscription() {
+func (e *Manager) CleanupSubscription() {
 	e.deleteOldSubscription(context.Background())
 }
 
-func (e *EventSubManager) deleteOldSubscription(ctx context.Context) error {
+func (e *Manager) deleteOldSubscription(ctx context.Context) error {
 	e.mu.Lock()
 	subscriptionID := e.subscriptionID
 	accessToken := e.cfg.AccessToken
@@ -267,7 +270,7 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (e *EventSubManager) Run(ctx context.Context) {
+func (e *Manager) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
 			return
@@ -355,7 +358,7 @@ func (e *EventSubManager) Run(ctx context.Context) {
 	}
 }
 
-func (e *EventSubManager) handleWSConnection(ctx context.Context, c *websocket.Conn) bool {
+func (e *Manager) handleWSConnection(ctx context.Context, c *websocket.Conn) bool {
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
