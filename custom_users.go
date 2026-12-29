@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	_ "image/gif"
 	"os"
 	"strings"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
@@ -148,10 +150,11 @@ func (a *App) refreshCustomUsersList() {
 			a.customUserStatusLbl.SetText(fmt.Sprintf("Removed custom image for %s.", user.Username))
 		})
 
+		preview := newCustomUserPreview(user.ImageFile)
 		row := container.NewBorder(
 			nil,
 			nil,
-			nil,
+			container.NewGridWrap(fyne.NewSize(64, 64), preview),
 			container.NewHBox(enabledCheck, removeBtn),
 			container.NewVBox(usernameLbl, imageLbl),
 		)
@@ -160,4 +163,17 @@ func (a *App) refreshCustomUsersList() {
 	}
 
 	a.customUserList.Refresh()
+}
+
+func newCustomUserPreview(path string) fyne.CanvasObject {
+	if info, err := os.Stat(path); err != nil || info.IsDir() {
+		placeholder := widget.NewLabel("No preview")
+		placeholder.Alignment = fyne.TextAlignCenter
+		return container.NewCenter(placeholder)
+	}
+
+	img := canvas.NewImageFromFile(path)
+	img.FillMode = canvas.ImageFillContain
+	img.ScaleMode = canvas.ImageScaleSmooth
+	return img
 }
