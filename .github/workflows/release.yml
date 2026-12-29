@@ -108,14 +108,14 @@ jobs:
           $tag = "${{ steps.version.outputs.tag }}"
           $prev = git tag --list 'v*' --sort=-version:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
           if ($prev) {
-              $commits = git log --pretty=format:"- %s" "$prev..HEAD"
+              $commitLines = @(git log --pretty=format:"- %s" "$prev..HEAD")
           } else {
-              $commits = git log --pretty=format:"- %s" HEAD
+              $commitLines = @(git log --pretty=format:"- %s" HEAD)
           }
-          if (-not $commits) {
-              $commits = "- No commit messages found"
+          if ($commitLines.Count -eq 0) {
+              $commitLines = @("- No commit messages found")
           }
-          $content = @("## Changes", "", $commits) -join "`n"
+          $content = "## Changes`n`n" + ($commitLines -join "`n")
           Set-Content -Path build/release-notes.md -Value $content -Encoding utf8NoBOM
 
       - name: Publish GitHub Release
