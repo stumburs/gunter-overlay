@@ -22,7 +22,7 @@ func handleUpdateHelper(args []string) bool {
 	newPath := args[1]
 	targetPath := args[2]
 	if pid, err := strconv.Atoi(args[3]); err == nil && pid > 0 {
-		waitForProcessExit(pid, 30*time.Second)
+		waitForProcessExit(pid, 5*time.Second)
 	}
 
 	if err := installUpdate(newPath, targetPath); err != nil {
@@ -63,10 +63,25 @@ func installUpdate(newPath, targetPath string) error {
 		return err
 	}
 
+	// Copy next to the target first so the final rename is same-volume even
+	// when the download was placed in the system temp directory.
+	staged := fmt.Sprintf("%s.new-%d", targetPath, time.Now().UnixNano())
+	if err := copyFile(newPath, staged); err != nil {
+		return fmt.Errorf("stage update next to executable: %w", err)
+	}
+	installed := false
+	defer func() {
+		if !installed {
+			_ = os.Remove(staged)
+		}
+	}()
+
 	var lastErr error
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
-		if err := replaceFile(newPath, targetPath); err == nil {
+		if err := replaceExecutable(staged, targetPath); err == nil {
+			installed = true
+			_ = os.Remove(newPath)
 			return nil
 		} else {
 			lastErr = err
@@ -74,27 +89,36 @@ func installUpdate(newPath, targetPath string) error {
 		if time.Now().After(deadline) {
 			return lastErr
 		}
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 
-func replaceFile(src, dst string) error {
-	// Same-volume rename is atomic and replaces the destination on Windows.
-	if err := os.Rename(src, dst); err == nil {
-		return nil
+func replaceExecutable(staged, target string) error {
+	backup := fmt.Sprintf("%s.old-%d", target, time.Now().UnixNano())
+
+	// Windows does not allow overwriting a running executable, but it does
+	// allow renaming it. Move the old executable aside, put the new one in
+	// place, and clean up the backup when possible.
+	if err := os.Rename(target, backup); err != nil {
+		if os.IsNotExist(err) {
+			return os.Rename(staged, target)
+		}
+		// Fallback if moving the old file aside failed for a transient reason.
+		if directErr := os.Rename(staged, target); directErr == nil {
+			return nil
+		}
+		return err
 	}
 
-	// Fallback for cross-volume downloads or transient sharing violations:
-	// copy next to the target, then rename over it.
-	staged := fmt.Sprintf("%s.update-%d", dst, time.Now().UnixNano())
-	if err := copyFile(src, staged); err != nil {
+	if err := os.Rename(staged, target); err != nil {
+		// Roll back so the original executable is still launchable.
+		_ = os.Rename(backup, target)
 		return err
 	}
-	if err := os.Rename(staged, dst); err != nil {
-		_ = os.Remove(staged)
-		return err
-	}
-	_ = os.Remove(src)
+
+	// If another instance is still holding the old executable, removal can
+	// fail; cleanupStaleUpdaters will remove it on a later launch.
+	_ = os.Remove(backup)
 	return nil
 }
 
@@ -125,6 +149,9 @@ func cleanupStaleUpdaters() {
 	patterns := []string{
 		filepath.Join(os.TempDir(), "gunter-overlay-updater-*.exe"),
 		filepath.Join(os.TempDir(), "gunter-overlay-update-*.exe"),
+	}
+	if self, err := os.Executable(); err == nil {
+		patterns = append(patterns, self+".old-*", self+".new-*")
 	}
 	for _, pattern := range patterns {
 		matches, err := filepath.Glob(pattern)
