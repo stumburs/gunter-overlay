@@ -659,13 +659,44 @@ func (a *App) buildLogTab() fyne.CanvasObject {
 	)
 
 	clearBtn := widget.NewButton("Clear Log", func() {
-		a.logMu.Lock()
-		a.logMessages = nil
-		a.logMu.Unlock()
-		a.logList.Refresh()
+		dialog.ShowConfirm("Clear Log", "Are you sure you want to clear the entire log?", func(ok bool) {
+			if !ok {
+				return
+			}
+			a.logMu.Lock()
+			a.logMessages = nil
+			a.logMu.Unlock()
+			a.logList.Refresh()
+		}, a.mainWindow)
 	})
 
-	return container.NewBorder(nil, nil, nil, clearBtn, a.logList)
+	exportBtn := widget.NewButton("Export Log", func() {
+		saveDialog := dialog.NewFileSave(func(writer fyne.URIWriteCloser, err error) {
+			if err != nil {
+				dialog.ShowError(err, a.mainWindow)
+				return
+			}
+			if writer == nil {
+				return
+			}
+			defer writer.Close()
+
+			a.logMu.Lock()
+			content := strings.Join(a.logMessages, "\n")
+			a.logMu.Unlock()
+			if content != "" {
+				content += "\n"
+			}
+			if _, err := writer.Write([]byte(content)); err != nil {
+				dialog.ShowError(fmt.Errorf("failed to export log: %w", err), a.mainWindow)
+			}
+		}, a.mainWindow)
+		saveDialog.SetFileName("gunter-overlay-log-" + time.Now().Format("20060102-150405") + ".txt")
+		saveDialog.Show()
+	})
+
+	bottomBar := container.NewGridWithColumns(2, clearBtn, exportBtn)
+	return container.NewBorder(nil, bottomBar, nil, nil, a.logList)
 }
 
 func (a *App) loadSettingsFields() {
