@@ -104,5 +104,17 @@ func (a *App) updateStatusIndicator() {
 			a.mainTabs.Refresh()
 		}
 	}
+	if a.authCircle != nil {
+		authIcon := statusIcons[a.authLevel]
+		if a.authCircle.Resource != authIcon {
+			a.authCircle.SetResource(authIcon)
+		}
+	}
+	if a.eventsubCircle != nil {
+		eventsubIcon := statusIcons[a.eventsubLevel]
+		if a.eventsubCircle.Resource != eventsubIcon {
+			a.eventsubCircle.SetResource(eventsubIcon)
+		}
+	}
 	setTaskbarBadge(level)
 }

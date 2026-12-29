@@ -44,18 +44,19 @@ type App struct {
 	settingsSavedLbl *widget.Label
 
 	// Auth widgets
+	authCircle      *widget.Icon
+	eventsubCircle  *widget.Icon
 	authStatusLbl   *widget.Label
 	authCodeLbl     *widget.Label
 	authCodeEntry   *widget.Entry
 	overlayURLEntry *widget.Entry
 	esSubStatusLbl  *widget.Label
-	imageCountLbl   *widget.Label
 	authBtn         *widget.Button
 	signOutBtn      *widget.Button
 	copyCodeBtn     *widget.Button
 
 	// Gunters widgets
-	guntersCountLbl  *widget.Label
+	imageCountLbl    *widget.Label
 	guntersStatusLbl *widget.Label
 
 	// Custom Users widgets
@@ -107,6 +108,10 @@ type App struct {
 
 func NewApp() *App {
 	return &App{}
+}
+
+func boldLabel(text string) *widget.Label {
+	return widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 }
 
 func (a *App) Run() {
@@ -245,25 +250,26 @@ func (a *App) buildSettingsTab() fyne.CanvasObject {
 	imageRow := container.NewBorder(nil, nil, nil, browseBtn, a.imageFileEntry)
 
 	form := container.NewVBox(
-		widget.NewLabel("Client ID"),
+		boldLabel("Client ID"),
 		a.clientIDEntry,
 		noteLabel,
 		widget.NewSeparator(),
-		widget.NewLabel("Target Channel"),
+		boldLabel("Target Channel"),
 		a.channelEntry,
-		widget.NewLabel("Redeem Name"),
+		boldLabel("Redeem Name"),
 		a.redeemNameEntry,
-		widget.NewLabel("Image / GIF File"),
+		boldLabel("Image / GIF File"),
 		imageRow,
 		widget.NewSeparator(),
-		widget.NewLabel("Port"),
+		boldLabel("Port"),
 		a.portEntry,
 		container.NewGridWithColumns(2,
-			container.NewVBox(widget.NewLabel("Overlay Width"), a.overlayWEntry),
-			container.NewVBox(widget.NewLabel("Overlay Height"), a.overlayHEntry),
+			container.NewVBox(boldLabel("Overlay Width"), a.overlayWEntry),
+			container.NewVBox(boldLabel("Overlay Height"), a.overlayHEntry),
 		),
 		widget.NewSeparator(),
-		container.NewBorder(nil, nil, nil, a.settingsSavedLbl, saveBtn),
+		a.settingsSavedLbl,
+		saveBtn,
 	)
 
 	return container.NewVScroll(form)
@@ -296,46 +302,23 @@ func (a *App) buildAuthTab() fyne.CanvasObject {
 	})
 	a.signOutBtn.Disable()
 
-	a.overlayURLEntry = widget.NewEntry()
-	a.overlayURLEntry.Disable()
-	a.overlayURLEntry.SetPlaceHolder("Start the overlay server first...")
-
-	copyURLBtn := widget.NewButton("Copy URL", func() {
-		a.mainWindow.Clipboard().SetContent(a.overlayURLEntry.Text)
-	})
-
-	clearImagesBtn := widget.NewButton("Clear Images", func() {
-		dialog.ShowConfirm("Clear Images", "Are you sure you want to clear all images on screen?", func(ok bool) {
-			if ok {
-				a.overlay.BroadcastClear()
-				a.overlay.ClearSavedImages()
-			}
-		}, a.mainWindow)
-	})
-
 	a.esSubStatusLbl = widget.NewLabel("EventSub: Not connected")
-	a.imageCountLbl = widget.NewLabel(fmt.Sprintf("Images on screen: %d", a.overlay.SavedImageCount()))
+	a.authCircle = widget.NewIcon(statusIcons[a.authLevel])
+	a.eventsubCircle = widget.NewIcon(statusIcons[statusRed])
 
 	authCodeBox := container.NewVBox(a.authCodeLbl, a.authCodeEntry, a.copyCodeBtn)
 
-	overlayURLRow := container.NewBorder(nil, nil, nil, copyURLBtn, a.overlayURLEntry)
-
-	overlayNote := widget.NewLabel("The overlay server starts automatically with the app, and EventSub connects automatically after authentication. In OBS use this URL as a Browser Source (not Local file). If OBS was already open before the app started, refresh the source once; after that it reconnects automatically.")
-	overlayNote.Wrapping = fyne.TextWrapWord
+	twitchTitle := widget.NewLabelWithStyle("Twitch", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	eventsubTitle := widget.NewLabelWithStyle("EventSub", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	content := container.NewVBox(
-		widget.NewLabel("Authentication"),
+		container.NewHBox(a.authCircle, twitchTitle),
 		a.authStatusLbl,
 		authCodeBox,
 		container.NewGridWithColumns(2, a.authBtn, a.signOutBtn),
 		widget.NewSeparator(),
-		widget.NewLabel("Overlay"),
-		overlayURLRow,
-		overlayNote,
-		clearImagesBtn,
-		widget.NewSeparator(),
+		container.NewHBox(a.eventsubCircle, eventsubTitle),
 		a.esSubStatusLbl,
-		a.imageCountLbl,
 	)
 
 	return container.NewVScroll(content)
@@ -418,7 +401,7 @@ func (a *App) buildPreviewTab() fyne.CanvasObject {
 	})
 
 	content := container.NewVBox(
-		widget.NewLabel("Preview"),
+		boldLabel("Preview"),
 		widget.NewLabel("Test images independently from redeems. Settings apply to both preview and on-screen images."),
 		widget.NewSeparator(),
 		a.previewModeBtn,
@@ -629,8 +612,20 @@ func formatDownloadProgress(version string, downloaded, total int64) string {
 }
 
 func (a *App) buildGuntersTab() fyne.CanvasObject {
-	a.guntersCountLbl = widget.NewLabel(fmt.Sprintf("Images on screen: %d", a.overlay.SavedImageCount()))
+	a.imageCountLbl = widget.NewLabel(fmt.Sprintf("Images on screen: %d", a.overlay.SavedImageCount()))
 	a.guntersStatusLbl = widget.NewLabel("")
+
+	a.overlayURLEntry = widget.NewEntry()
+	a.overlayURLEntry.Disable()
+	a.overlayURLEntry.SetPlaceHolder("Overlay URL...")
+
+	copyURLBtn := widget.NewButton("Copy URL", func() {
+		a.mainWindow.Clipboard().SetContent(a.overlayURLEntry.Text)
+	})
+	overlayURLRow := container.NewBorder(nil, nil, nil, copyURLBtn, a.overlayURLEntry)
+
+	overlayNote := widget.NewLabel("The overlay server starts automatically with the app, and EventSub connects automatically after authentication. In OBS use this URL as a Browser Source (not Local file). If OBS was already open before the app started, refresh the source once; after that it reconnects automatically.")
+	overlayNote.Wrapping = fyne.TextWrapWord
 
 	addBtn := widget.NewButton("Add Gunter", func() {
 		a.overlay.AddManualImage()
@@ -645,12 +640,28 @@ func (a *App) buildGuntersTab() fyne.CanvasObject {
 		}
 	})
 
+	clearImagesBtn := widget.NewButton("Clear Images", func() {
+		dialog.ShowConfirm("Clear Images", "Are you sure you want to clear all images on screen?", func(ok bool) {
+			if ok {
+				a.overlay.BroadcastClear()
+				a.overlay.ClearSavedImages()
+				a.guntersStatusLbl.SetText("Cleared all images.")
+			}
+		}, a.mainWindow)
+	})
+
+	overlayTitle := widget.NewLabelWithStyle("Overlay", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
 	content := container.NewVBox(
-		widget.NewLabel("Gunters"),
+		boldLabel("Gunters"),
 		widget.NewSeparator(),
-		a.guntersCountLbl,
-		container.NewGridWithColumns(2, addBtn, removeBtn),
+		a.imageCountLbl,
+		container.NewGridWithColumns(3, addBtn, removeBtn, clearImagesBtn),
 		a.guntersStatusLbl,
+		widget.NewSeparator(),
+		overlayTitle,
+		overlayURLRow,
+		overlayNote,
 	)
 
 	return container.NewVScroll(content)
@@ -928,9 +939,6 @@ func (a *App) onImageCountChanged(count int) {
 	fyne.Do(func() {
 		if a.imageCountLbl != nil {
 			a.imageCountLbl.SetText(fmt.Sprintf("Images on screen: %d", count))
-		}
-		if a.guntersCountLbl != nil {
-			a.guntersCountLbl.SetText(fmt.Sprintf("Images on screen: %d", count))
 		}
 	})
 }
