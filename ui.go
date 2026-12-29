@@ -92,9 +92,17 @@ type App struct {
 	updateChecking    bool
 	updateDownloading bool
 
-	eventsubOnce sync.Once
-	ctx          context.Context
-	cancel       context.CancelFunc
+	mainTabs      *container.AppTabs
+	statusTabItem *container.TabItem
+	authLevel     statusLevel
+	eventsubLevel statusLevel
+
+	eventsubMu      sync.Mutex
+	eventsubCancel  context.CancelFunc
+	eventsubDone    chan struct{}
+	eventsubRunning bool
+	ctx             context.Context
+	cancel          context.CancelFunc
 }
 
 func NewApp() *App {
@@ -122,15 +130,18 @@ func (a *App) Run() {
 	a.overlay.SetOnPreviewCountChanged(a.onPreviewCountChanged)
 
 	updatesTab := container.NewTabItem("Check for Update", a.buildUpdateTab())
+	statusTab := container.NewTabItem("Auth & Status", a.buildAuthTab())
+	a.statusTabItem = statusTab
 	tabs := container.NewAppTabs(
 		container.NewTabItem("Settings", a.buildSettingsTab()),
-		container.NewTabItem("Auth & Status", a.buildAuthTab()),
+		statusTab,
 		container.NewTabItem("Preview", a.buildPreviewTab()),
 		container.NewTabItem("Gunters", a.buildGuntersTab()),
 		container.NewTabItem("Custom Users", a.buildCustomUsersTab()),
 		container.NewTabItem("Log", a.buildLogTab()),
 		updatesTab,
 	)
+	a.mainTabs = tabs
 	tabs.SetTabLocation(container.TabLocationTop)
 	tabs.OnSelected = func(tab *container.TabItem) {
 		if tab == updatesTab {
@@ -154,6 +165,14 @@ func (a *App) Run() {
 
 	// Auto-connect EventSub if the saved settings and auth are already usable.
 	a.maybeStartEventSub()
+
+	// Refresh the taskbar badge once the window has been created/shown.
+	go func() {
+		time.Sleep(800 * time.Millisecond)
+		fyne.Do(func() {
+			a.updateStatusIndicator()
+		})
+	}()
 
 	// If the app was just updated, show the new release's changelog once the
 	// main window is visible.
@@ -719,6 +738,9 @@ func (a *App) loadSettingsFields() {
 		a.authStatusLbl.SetText("Authenticated (token saved)")
 		a.signOutBtn.Enable()
 		a.authBtn.Disable()
+		a.authLevel = statusGreen
+	} else {
+		a.authLevel = statusRed
 	}
 
 	if a.cfg.Port > 0 {
@@ -740,6 +762,8 @@ func (a *App) loadSettingsFields() {
 		a.sizeMaxSlider.Value = a.cfg.SizeVariationMax
 		a.sizeMaxLbl.SetText(fmt.Sprintf("Size max: %.2fx", a.cfg.SizeVariationMax))
 	}
+
+	a.updateStatusIndicator()
 }
 
 func (a *App) saveSettings() error {
@@ -790,10 +814,46 @@ func (a *App) maybeStartEventSub() {
 	if strings.TrimSpace(a.cfg.AccessToken) == "" && strings.TrimSpace(a.cfg.RefreshToken) == "" {
 		return
 	}
-	a.eventsubOnce.Do(func() {
-		a.appendLog("EventSub: auto-connecting...")
-		go a.eventsub.Run(a.ctx)
-	})
+
+	a.eventsubMu.Lock()
+	if a.eventsubRunning {
+		a.eventsubMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	done := make(chan struct{})
+	a.eventsubRunning = true
+	a.eventsubCancel = cancel
+	a.eventsubDone = done
+	a.eventsubMu.Unlock()
+
+	a.appendLog("EventSub: auto-connecting...")
+	go func() {
+		defer func() {
+			close(done)
+			a.eventsubMu.Lock()
+			if a.eventsubDone == done {
+				a.eventsubRunning = false
+				a.eventsubCancel = nil
+				a.eventsubDone = nil
+			}
+			a.eventsubMu.Unlock()
+		}()
+		a.eventsub.Run(ctx)
+	}()
+}
+
+func (a *App) stopEventSub() {
+	a.eventsubMu.Lock()
+	cancel := a.eventsubCancel
+	a.eventsubRunning = false
+	a.eventsubCancel = nil
+	a.eventsubDone = nil
+	a.eventsubMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (a *App) onAuthStatusChange(status AuthStatus, msg string) {
@@ -806,9 +866,14 @@ func (a *App) onAuthStatusChange(status AuthStatus, msg string) {
 			a.authCodeLbl.Hide()
 			a.authCodeEntry.Hide()
 			a.copyCodeBtn.Hide()
+			a.authLevel = statusRed
+			a.stopEventSub()
+			a.esSubStatusLbl.SetText("EventSub: Not connected")
+			a.eventsubLevel = statusRed
 		case AuthStatusAuthenticating:
 			a.authStatusLbl.SetText(msg)
 			a.authBtn.Disable()
+			a.authLevel = statusYellow
 		case AuthStatusAuthenticated:
 			a.authStatusLbl.SetText(msg)
 			a.authBtn.Disable()
@@ -816,6 +881,7 @@ func (a *App) onAuthStatusChange(status AuthStatus, msg string) {
 			a.authCodeLbl.Hide()
 			a.authCodeEntry.Hide()
 			a.copyCodeBtn.Hide()
+			a.authLevel = statusGreen
 			a.maybeStartEventSub()
 		case AuthStatusError:
 			a.authStatusLbl.SetText("Error: " + msg)
@@ -823,7 +889,9 @@ func (a *App) onAuthStatusChange(status AuthStatus, msg string) {
 			a.authCodeLbl.Hide()
 			a.authCodeEntry.Hide()
 			a.copyCodeBtn.Hide()
+			a.authLevel = statusRed
 		}
+		a.updateStatusIndicator()
 	})
 }
 
@@ -851,6 +919,8 @@ func (a *App) onRedeem(userName, rewardTitle string) {
 func (a *App) onEventSubStatus(status string) {
 	fyne.Do(func() {
 		a.esSubStatusLbl.SetText(status)
+		a.eventsubLevel = eventsubLevelForStatus(status)
+		a.updateStatusIndicator()
 	})
 }
 

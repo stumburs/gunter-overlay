@@ -256,12 +256,21 @@ func (e *EventSubManager) deleteOldSubscription(ctx context.Context) error {
 	return fmt.Errorf("failed to delete subscription (%d): %s", resp.StatusCode, string(body))
 }
 
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (e *EventSubManager) Run(ctx context.Context) {
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
 		}
 
 		e.mu.Lock()
@@ -269,30 +278,37 @@ func (e *EventSubManager) Run(ctx context.Context) {
 		e.mu.Unlock()
 
 		if clientID == "" {
-			time.Sleep(2 * time.Second)
+			if !sleepContext(ctx, 2*time.Second) {
+				return
+			}
 			continue
 		}
 
 		if err := e.auth.EnsureToken(ctx); err != nil {
 			if !e.auth.IsAuthenticated() {
 				// Signed out or not authenticated yet; wait quietly for auth.
-				select {
-				case <-ctx.Done():
+				if !sleepContext(ctx, 2*time.Second) {
 					return
-				case <-time.After(2 * time.Second):
 				}
 				continue
 			}
 			e.log(fmt.Sprintf("Auth error: %v, retrying in 5s...", err))
-			time.Sleep(5 * time.Second)
+			if !sleepContext(ctx, 5*time.Second) {
+				return
+			}
 			continue
 		}
 
 		// Resolve broadcaster ID
 		broadcasterID, err := e.GetBroadcasterID(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			e.log(fmt.Sprintf("Failed to get broadcaster ID: %v, retrying in 5s...", err))
-			time.Sleep(5 * time.Second)
+			if !sleepContext(ctx, 5*time.Second) {
+				return
+			}
 			continue
 		}
 		e.mu.Lock()
@@ -304,36 +320,63 @@ func (e *EventSubManager) Run(ctx context.Context) {
 		e.log("Connecting to EventSub WebSocket...")
 		c, _, err := websocket.DefaultDialer.Dial("wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=60", nil)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			e.notifyStatus("EventSub: Connection failed, retrying...")
 			e.log(fmt.Sprintf("WebSocket dial failed: %v, retrying in 5s...", err))
-			time.Sleep(5 * time.Second)
+			if !sleepContext(ctx, 5*time.Second) {
+				return
+			}
 			continue
 		}
 
 		e.log("EventSub WebSocket connected")
 		sessionEstablished := e.handleWSConnection(ctx, c)
-		c.Close()
+		_ = c.Close()
+		if ctx.Err() != nil {
+			return
+		}
 
 		if !sessionEstablished {
 			e.notifyStatus("EventSub: Session failed, reconnecting...")
 			e.log("Session not established, reconnecting in 5s...")
-			time.Sleep(5 * time.Second)
+			if !sleepContext(ctx, 5*time.Second) {
+				return
+			}
 			continue
 		}
 
 		e.notifyStatus("EventSub: Disconnected, reconnecting...")
 		e.log("WebSocket disconnected, reconnecting in 3s...")
-		time.Sleep(3 * time.Second)
+		if !sleepContext(ctx, 3*time.Second) {
+			return
+		}
 	}
 }
 
 func (e *EventSubManager) handleWSConnection(ctx context.Context, c *websocket.Conn) bool {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+		case <-done:
+		}
+	}()
+
 	c.SetReadDeadline(time.Now().Add(90 * time.Second))
 
 	for {
 		_, message, err := c.ReadMessage()
 		if err != nil {
-			e.log(fmt.Sprintf("WebSocket read error: %v", err))
+			if ctx.Err() == nil {
+				e.log(fmt.Sprintf("WebSocket read error: %v", err))
+			}
+			return false
+		}
+		if ctx.Err() != nil {
 			return false
 		}
 
