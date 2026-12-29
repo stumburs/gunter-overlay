@@ -88,8 +88,9 @@ type App struct {
 	updateChecking    bool
 	updateDownloading bool
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	eventsubOnce sync.Once
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 func NewApp() *App {
@@ -140,6 +141,14 @@ func (a *App) Run() {
 
 	// Load saved values into fields
 	a.loadSettingsFields()
+
+	// Start the HTTP overlay server immediately so OBS Browser Sources can
+	// connect as soon as the app opens, and previously loaded overlay pages
+	// reconnect automatically after an app restart.
+	go a.overlay.Start()
+
+	// Auto-connect EventSub if the saved settings and auth are already usable.
+	a.maybeStartEventSub()
 
 	// If the app was just updated, show the new release's changelog once the
 	// main window is visible.
@@ -202,9 +211,11 @@ func (a *App) buildSettingsTab() fyne.CanvasObject {
 	saveBtn := widget.NewButton("Save Settings", func() {
 		if err := a.saveSettings(); err != nil {
 			a.settingsSavedLbl.SetText("Error: " + err.Error())
-		} else {
-			a.settingsSavedLbl.SetText("Settings saved!")
+			return
 		}
+		a.settingsSavedLbl.SetText("Settings saved!")
+		go a.overlay.Start()
+		a.maybeStartEventSub()
 	})
 
 	imageRow := container.NewBorder(nil, nil, nil, browseBtn, a.imageFileEntry)
@@ -269,10 +280,6 @@ func (a *App) buildAuthTab() fyne.CanvasObject {
 		a.mainWindow.Clipboard().SetContent(a.overlayURLEntry.Text)
 	})
 
-	startServerBtn := widget.NewButton("Start Overlay Server", func() {
-		a.startOverlayServer()
-	})
-
 	clearImagesBtn := widget.NewButton("Clear Images", func() {
 		dialog.ShowConfirm("Clear Images", "Are you sure you want to clear all images on screen?", func(ok bool) {
 			if ok {
@@ -289,6 +296,9 @@ func (a *App) buildAuthTab() fyne.CanvasObject {
 
 	overlayURLRow := container.NewBorder(nil, nil, nil, copyURLBtn, a.overlayURLEntry)
 
+	overlayNote := widget.NewLabel("The overlay server starts automatically with the app, and EventSub connects automatically after authentication. In OBS use this URL as a Browser Source (not Local file). If OBS was already open before the app started, refresh the source once; after that it reconnects automatically.")
+	overlayNote.Wrapping = fyne.TextWrapWord
+
 	content := container.NewVBox(
 		widget.NewLabel("Authentication"),
 		a.authStatusLbl,
@@ -297,8 +307,8 @@ func (a *App) buildAuthTab() fyne.CanvasObject {
 		widget.NewSeparator(),
 		widget.NewLabel("Overlay"),
 		overlayURLRow,
-		container.NewGridWithColumns(2, startServerBtn, clearImagesBtn),
-		widget.NewLabel("Remember to refresh the browser source in OBS after starting the server."),
+		overlayNote,
+		clearImagesBtn,
 		widget.NewSeparator(),
 		a.esSubStatusLbl,
 		a.imageCountLbl,
@@ -707,24 +717,19 @@ func (a *App) startAuth() {
 	}()
 }
 
-func (a *App) startOverlayServer() {
-	if err := a.saveSettings(); err != nil {
-		a.appendLog(fmt.Sprintf("Failed to save settings: %v", err))
+func (a *App) maybeStartEventSub() {
+	if strings.TrimSpace(a.cfg.ClientID) == "" ||
+		strings.TrimSpace(a.cfg.TargetChannel) == "" ||
+		strings.TrimSpace(a.cfg.RedeemName) == "" {
 		return
 	}
-
-	fyne.Do(func() {
-		a.overlayURLEntry.SetText(fmt.Sprintf("http://localhost:%d/", a.cfg.Port))
+	if strings.TrimSpace(a.cfg.AccessToken) == "" && strings.TrimSpace(a.cfg.RefreshToken) == "" {
+		return
+	}
+	a.eventsubOnce.Do(func() {
+		a.appendLog("EventSub: auto-connecting...")
+		go a.eventsub.Run(a.ctx)
 	})
-	a.appendLog("Starting overlay server...")
-
-	go a.overlay.Start()
-
-	// Start EventSub after a short delay
-	go func() {
-		time.Sleep(1 * time.Second)
-		a.eventsub.Run(a.ctx)
-	}()
 }
 
 func (a *App) onAuthStatusChange(status AuthStatus, msg string) {
@@ -747,6 +752,7 @@ func (a *App) onAuthStatusChange(status AuthStatus, msg string) {
 			a.authCodeLbl.Hide()
 			a.authCodeEntry.Hide()
 			a.copyCodeBtn.Hide()
+			a.maybeStartEventSub()
 		case AuthStatusError:
 			a.authStatusLbl.SetText("Error: " + msg)
 			a.authBtn.Enable()

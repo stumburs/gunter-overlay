@@ -75,10 +75,16 @@ to live. On first start the app creates `data/config.json` and
 1. In the **Settings** tab, enter your Twitch Client ID (from
    [dev.twitch.tv/console](https://dev.twitch.tv/console)), target channel,
    redeem name, image/GIF path, port, and overlay resolution.
-2. In **Auth & Status**, click **Authenticate with Twitch**, complete the device
-   code flow, then click **Start Overlay Server**.
+2. In **Auth & Status**, click **Authenticate with Twitch** and complete the
+   device code flow. The overlay HTTP server auto-starts with the app, and
+   EventSub auto-connects on launch or right after authentication.
 3. Add `http://localhost:<port>/` to OBS as a Browser Source sized to match your
    overlay resolution.
+   - The overlay server starts automatically when the app launches, so keep
+     Gunter Overlay running before opening/loading the OBS Browser Source.
+   - If the OBS source was loaded while the app was closed, refresh the source
+     once after launching the app. After that, overlay pages reconnect
+     automatically across app/server restarts.
 4. Use the **Preview** tab to test image counts, scale, and size variation
    without redeeming the reward.
 

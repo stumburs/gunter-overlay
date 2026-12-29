@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -35,6 +37,10 @@ type OverlayServer struct {
 	previewImagesMu       sync.Mutex
 	customUsers           []CustomUser
 	customUsersMu         sync.RWMutex
+	startMu               sync.Mutex
+	started               bool
+	runningPort           int
+	httpServer            *http.Server
 	sseMu                 sync.Mutex
 	sseClients            map[chan []byte]bool
 	savedImagesFile       string
@@ -536,6 +542,34 @@ func (o *OverlayServer) BroadcastPreviewMode(enabled bool) {
 }
 
 func (o *OverlayServer) Start() {
+	for {
+		o.startMu.Lock()
+		port := o.cfg.Port
+		if port == 0 {
+			port = 8080
+		}
+		if o.started {
+			if o.runningPort == port {
+				o.startMu.Unlock()
+				return
+			}
+			old := o.httpServer
+			o.httpServer = nil
+			o.started = false
+			o.startMu.Unlock()
+			if old != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = old.Shutdown(ctx)
+				cancel()
+			}
+			continue
+		}
+		o.started = true
+		o.runningPort = port
+		o.startMu.Unlock()
+		break
+	}
+
 	o.loadSavedImages()
 	if o.onCountChanged != nil {
 		o.onCountChanged(o.SavedImageCount())
@@ -547,13 +581,24 @@ func (o *OverlayServer) Start() {
 	mux.HandleFunc("/image", o.serveImage)
 
 	port := o.cfg.Port
-
 	if port == 0 {
 		port = 8080
 	}
 
 	o.log(fmt.Sprintf("OBS Browser Source URL: http://localhost:%d/", port))
-	if err := http.ListenAndServe(fmt.Sprintf(":%d", port), mux); err != nil {
+	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux}
+	o.startMu.Lock()
+	o.httpServer = srv
+	o.startMu.Unlock()
+
+	err := srv.ListenAndServe()
+	o.startMu.Lock()
+	if o.httpServer == srv {
+		o.httpServer = nil
+		o.started = false
+	}
+	o.startMu.Unlock()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		o.log(fmt.Sprintf("HTTP server error: %v", err))
 	}
 }

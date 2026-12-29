@@ -274,6 +274,15 @@ func (e *EventSubManager) Run(ctx context.Context) {
 		}
 
 		if err := e.auth.EnsureToken(ctx); err != nil {
+			if !e.auth.IsAuthenticated() {
+				// Signed out or not authenticated yet; wait quietly for auth.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+				continue
+			}
 			e.log(fmt.Sprintf("Auth error: %v, retrying in 5s...", err))
 			time.Sleep(5 * time.Second)
 			continue
