@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,29 +18,42 @@ type SavedImage struct {
 	Y        float64 `json:"y"`
 	Size     float64 `json:"size"`
 	Rotation float64 `json:"rotation"`
+	User     string  `json:"user,omitempty"`
+}
+
+type CustomUser struct {
+	Username  string `json:"username"`
+	ImageFile string `json:"image_file"`
+	Enabled   bool   `json:"enabled"`
 }
 
 type OverlayServer struct {
-	cfg             *Config
-	savedImages     []SavedImage
-	savedImagesMu   sync.Mutex
-	previewImages   []SavedImage
-	previewImagesMu sync.Mutex
-	sseMu           sync.Mutex
-	sseClients      map[chan []byte]bool
-	savedImagesFile string
-	onLog           func(string)
-	onClear         func()
-	onCountChanged  func(int)
+	cfg                   *Config
+	savedImages           []SavedImage
+	savedImagesMu         sync.Mutex
+	previewImages         []SavedImage
+	previewImagesMu       sync.Mutex
+	customUsers           []CustomUser
+	customUsersMu         sync.RWMutex
+	sseMu                 sync.Mutex
+	sseClients            map[chan []byte]bool
+	savedImagesFile       string
+	customUsersFile       string
+	onLog                 func(string)
+	onClear               func()
+	onCountChanged        func(int)
 	onPreviewCountChanged func(int)
 }
 
 func NewOverlayServer(cfg *Config) *OverlayServer {
-	return &OverlayServer{
+	o := &OverlayServer{
 		cfg:             cfg,
 		sseClients:      make(map[chan []byte]bool),
 		savedImagesFile: "data/saved_images.json",
+		customUsersFile: "data/custom_users.json",
 	}
+	o.loadCustomUsers()
+	return o
 }
 
 func (o *OverlayServer) SetOnLog(fn func(string)) {
@@ -64,6 +78,138 @@ func (o *OverlayServer) log(msg string) {
 	} else {
 		log.Println(msg)
 	}
+}
+
+func (o *OverlayServer) loadCustomUsers() {
+	data, err := os.ReadFile(o.customUsersFile)
+	if err != nil {
+		return
+	}
+	var users []CustomUser
+	if err := json.Unmarshal(data, &users); err != nil {
+		o.log(fmt.Sprintf("Failed to parse custom users: %v", err))
+		return
+	}
+	o.customUsersMu.Lock()
+	o.customUsers = users
+	o.customUsersMu.Unlock()
+}
+
+func (o *OverlayServer) saveCustomUsers(users []CustomUser) error {
+	if err := os.MkdirAll("data", 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(users, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(o.customUsersFile, data, 0644)
+}
+
+func (o *OverlayServer) CustomUsers() []CustomUser {
+	o.customUsersMu.RLock()
+	defer o.customUsersMu.RUnlock()
+	users := make([]CustomUser, len(o.customUsers))
+	copy(users, o.customUsers)
+	return users
+}
+
+func (o *OverlayServer) updateCustomUsers(mutate func([]CustomUser) ([]CustomUser, error)) error {
+	o.customUsersMu.Lock()
+	updated, err := mutate(append([]CustomUser(nil), o.customUsers...))
+	if err != nil {
+		o.customUsersMu.Unlock()
+		return err
+	}
+	if err := o.saveCustomUsers(updated); err != nil {
+		o.customUsersMu.Unlock()
+		return err
+	}
+	o.customUsers = updated
+	o.customUsersMu.Unlock()
+
+	o.redrawSavedImages()
+	return nil
+}
+
+func (o *OverlayServer) AddCustomUser(user CustomUser) error {
+	user.Username = strings.TrimSpace(user.Username)
+	user.ImageFile = strings.TrimSpace(user.ImageFile)
+	if user.Username == "" {
+		return fmt.Errorf("username is required")
+	}
+	if user.ImageFile == "" {
+		return fmt.Errorf("image file is required")
+	}
+	return o.updateCustomUsers(func(users []CustomUser) ([]CustomUser, error) {
+		for _, existing := range users {
+			if strings.EqualFold(existing.Username, user.Username) {
+				return nil, fmt.Errorf("a custom image for %q already exists", existing.Username)
+			}
+		}
+		return append(users, user), nil
+	})
+}
+
+func (o *OverlayServer) SetCustomUserEnabled(username string, enabled bool) error {
+	return o.updateCustomUsers(func(users []CustomUser) ([]CustomUser, error) {
+		for i := range users {
+			if strings.EqualFold(users[i].Username, username) {
+				users[i].Enabled = enabled
+				return users, nil
+			}
+		}
+		return nil, fmt.Errorf("custom user %q not found", username)
+	})
+}
+
+func (o *OverlayServer) RemoveCustomUser(username string) error {
+	return o.updateCustomUsers(func(users []CustomUser) ([]CustomUser, error) {
+		filtered := make([]CustomUser, 0, len(users))
+		found := false
+		for _, user := range users {
+			if strings.EqualFold(user.Username, username) {
+				found = true
+				continue
+			}
+			filtered = append(filtered, user)
+		}
+		if !found {
+			return nil, fmt.Errorf("custom user %q not found", username)
+		}
+		return filtered, nil
+	})
+}
+
+// imageFileForUser returns the enabled custom image for a user, or the default
+// image when there is no enabled override or its file is unavailable.
+func (o *OverlayServer) imageFileForUser(username string) string {
+	if username != "" {
+		o.customUsersMu.RLock()
+		defer o.customUsersMu.RUnlock()
+		for _, user := range o.customUsers {
+			if !user.Enabled || !strings.EqualFold(user.Username, username) || user.ImageFile == "" {
+				continue
+			}
+			if info, err := os.Stat(user.ImageFile); err == nil && !info.IsDir() {
+				return user.ImageFile
+			}
+		}
+	}
+	return o.cfg.ImageFile
+}
+
+func (o *OverlayServer) redrawSavedImages() {
+	o.savedImagesMu.Lock()
+	images := make([]SavedImage, len(o.savedImages))
+	copy(images, o.savedImages)
+	o.savedImagesMu.Unlock()
+
+	o.broadcastSSE(map[string]interface{}{
+		"type":   "saved-redraw",
+		"images": images,
+		"rev":    time.Now().UnixNano(),
+	})
 }
 
 func (o *OverlayServer) loadSavedImages() {
@@ -172,6 +318,7 @@ func (o *OverlayServer) computeImageData() SavedImage {
 
 func (o *OverlayServer) BroadcastRedeem(userName string) {
 	img := o.computeImageData()
+	img.User = userName
 	o.appendSavedImage(img)
 	o.broadcastSSE(map[string]interface{}{
 		"type":  "redeem",
@@ -368,6 +515,7 @@ func (o *OverlayServer) RecalculateSavedSizes() {
 	o.broadcastSSE(map[string]interface{}{
 		"type":   "saved-redraw",
 		"images": images,
+		"rev":    time.Now().UnixNano(),
 	})
 }
 
@@ -426,8 +574,11 @@ func (o *OverlayServer) serveOverlay(w http.ResponseWriter, r *http.Request) {
 }
 
 func (o *OverlayServer) serveImage(w http.ResponseWriter, r *http.Request) {
-	imageFile := o.cfg.ImageFile
+	imageFile := o.imageFileForUser(r.URL.Query().Get("user"))
 
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
 	http.ServeFile(w, r, imageFile)
 }
 
@@ -538,24 +689,31 @@ const overlayHTML = `<!DOCTYPE html>
         const container = document.getElementById('container');
         const previewContainer = document.getElementById('preview-container');
         const eventSource = new EventSource('/events');
-        let imageCounter = 0;
         let previewCounter = 0;
+        const aspectCache = new Map();
 
-        const sourceImg = new Image();
-        let sourceAspect = 1;
-        sourceImg.onload = function() {
-            sourceAspect = sourceImg.naturalWidth / sourceImg.naturalHeight;
-        };
-        sourceImg.src = '/image';
-
-        function getDisplaySize(requestedSize) {
-            if (sourceAspect >= 1) {
-                return { w: requestedSize, h: requestedSize / sourceAspect };
+        function imageURL(user, rev) {
+            let url = '/image';
+            if (user) {
+                url += '?user=' + encodeURIComponent(user);
             }
-            return { w: requestedSize * sourceAspect, h: requestedSize };
+            if (rev) {
+                url += (url.indexOf('?') === -1 ? '?' : '&') + 'v=' + encodeURIComponent(rev);
+            }
+            return url;
         }
 
-        function positionElement(el, data, h) {
+        function getDisplaySize(requestedSize, aspect) {
+            if (!aspect || aspect <= 0) {
+                aspect = 1;
+            }
+            if (aspect >= 1) {
+                return { w: requestedSize, h: requestedSize / aspect };
+            }
+            return { w: requestedSize * aspect, h: requestedSize };
+        }
+
+        function positionElement(el, data, dims) {
             const vw = document.body.clientWidth;
             if (data.rotation === 0) {
                 el.style.left = data.x + 'px';
@@ -564,25 +722,38 @@ const overlayHTML = `<!DOCTYPE html>
                 el.style.left = data.x + 'px';
                 el.style.top = '0px';
             } else if (data.rotation === -90) {
-                el.style.left = (vw - (h + data.size) / 2) + 'px';
-                el.style.top = data.y + 'px';
+                el.style.left = (vw - (dims.w + dims.h) / 2) + 'px';
+                el.style.top = (data.y + (dims.w - dims.h) / 2) + 'px';
             } else if (data.rotation === 90) {
-                el.style.left = ((h - data.size) / 2) + 'px';
-                el.style.top = data.y + 'px';
+                el.style.left = ((dims.h - dims.w) / 2) + 'px';
+                el.style.top = (data.y + (dims.w - dims.h) / 2) + 'px';
             }
             el.style.transform = 'rotate(' + data.rotation + 'deg)';
         }
 
-        function addInstance(parent, data, fade) {
+        function addInstance(parent, data, fade, rev) {
             const img = document.createElement('img');
-            img.src = '/image';
+            const url = imageURL(data.user, rev);
             img.className = 'floating-image';
             img.style.pointerEvents = 'none';
             img.style.userSelect = 'none';
 
-            const dims = getDisplaySize(data.size);
-            img.style.width = dims.w + 'px';
-            img.style.height = dims.h + 'px';
+            function layout(aspect) {
+                const dims = getDisplaySize(data.size, aspect);
+                img.style.width = dims.w + 'px';
+                img.style.height = dims.h + 'px';
+                positionElement(img, data, dims);
+            }
+
+            layout(aspectCache.get(url) || 1);
+            img.onload = function() {
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    const aspect = img.naturalWidth / img.naturalHeight;
+                    aspectCache.set(url, aspect);
+                    layout(aspect);
+                }
+            };
+            img.src = url;
 
             if (fade) {
                 img.style.opacity = '0';
@@ -592,7 +763,6 @@ const overlayHTML = `<!DOCTYPE html>
                 img.style.opacity = '1';
             }
 
-            positionElement(img, data, dims.h);
             img.style.zIndex = Math.round(10000 - data.size);
             parent.appendChild(img);
         }
@@ -606,6 +776,7 @@ const overlayHTML = `<!DOCTYPE html>
         eventSource.onmessage = (event) => {
             const msg = JSON.parse(event.data);
             if (msg.type === 'load') {
+                clearContainer(container);
                 msg.images.forEach(data => addInstance(container, data, false));
             } else if (msg.type === 'redeem') {
                 addInstance(container, msg.image, true);
@@ -613,12 +784,15 @@ const overlayHTML = `<!DOCTYPE html>
                 clearContainer(container);
             } else if (msg.type === 'saved-redraw') {
                 clearContainer(container);
-                msg.images.forEach(data => addInstance(container, data, false));
+                aspectCache.clear();
+                const rev = msg.rev || '';
+                msg.images.forEach(data => addInstance(container, data, false, rev));
             } else if (msg.type === 'preview-add') {
                 addInstance(previewContainer, msg.image, true);
             } else if (msg.type === 'preview-clear') {
                 clearContainer(previewContainer);
             } else if (msg.type === 'preview-load') {
+                clearContainer(previewContainer);
                 msg.images.forEach(data => addInstance(previewContainer, data, false));
             } else if (msg.type === 'preview-redraw') {
                 clearContainer(previewContainer);

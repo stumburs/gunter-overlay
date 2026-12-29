@@ -54,6 +54,13 @@ type App struct {
 	signOutBtn      *widget.Button
 	copyCodeBtn     *widget.Button
 
+	// Custom Users widgets
+	customUserList      *fyne.Container
+	customUsernameEntry *widget.Entry
+	customImageEntry    *widget.Entry
+	customEnabledCheck  *widget.Check
+	customUserStatusLbl *widget.Label
+
 	// Log widgets
 	logList     *widget.List
 	logMessages []string
@@ -114,6 +121,7 @@ func (a *App) Run() {
 		container.NewTabItem("Settings", a.buildSettingsTab()),
 		container.NewTabItem("Auth & Status", a.buildAuthTab()),
 		container.NewTabItem("Preview", a.buildPreviewTab()),
+		container.NewTabItem("Custom Users", a.buildCustomUsersTab()),
 		container.NewTabItem("Log", a.buildLogTab()),
 		updatesTab,
 	)
