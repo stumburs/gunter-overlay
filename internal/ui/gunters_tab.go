@@ -13,18 +13,6 @@ func (a *App) buildGuntersTab() fyne.CanvasObject {
 	a.imageCountLbl = widget.NewLabel(fmt.Sprintf("Images on screen: %d", a.overlay.SavedImageCount()))
 	a.guntersStatusLbl = widget.NewLabel("")
 
-	a.overlayURLEntry = widget.NewEntry()
-	a.overlayURLEntry.Disable()
-	a.overlayURLEntry.SetPlaceHolder("Overlay URL...")
-
-	copyURLBtn := widget.NewButton("Copy URL", func() {
-		a.mainWindow.Clipboard().SetContent(a.overlayURLEntry.Text)
-	})
-	overlayURLRow := container.NewBorder(nil, nil, nil, copyURLBtn, a.overlayURLEntry)
-
-	overlayNote := widget.NewLabel("The overlay server starts automatically with the app, and EventSub connects automatically after authentication. In OBS use this URL as a Browser Source (not Local file). If OBS was already open before the app started, refresh the source once; after that it reconnects automatically.")
-	overlayNote.Wrapping = fyne.TextWrapWord
-
 	addBtn := widget.NewButton("Add Gunter", func() {
 		a.overlay.AddManualImage()
 		a.guntersStatusLbl.SetText("Added a new image.")
@@ -48,18 +36,12 @@ func (a *App) buildGuntersTab() fyne.CanvasObject {
 		}, a.mainWindow)
 	})
 
-	overlayTitle := widget.NewLabelWithStyle("Overlay", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-
 	content := container.NewVBox(
 		boldLabel("Gunters"),
 		widget.NewSeparator(),
 		a.imageCountLbl,
 		container.NewGridWithColumns(3, addBtn, removeBtn, clearImagesBtn),
 		a.guntersStatusLbl,
-		widget.NewSeparator(),
-		overlayTitle,
-		overlayURLRow,
-		overlayNote,
 	)
 
 	return container.NewVScroll(content)

@@ -143,7 +143,7 @@ func (a *App) Run() {
 	tabs := container.NewAppTabs(
 		container.NewTabItem("Settings", a.buildSettingsTab()),
 		statusTab,
-		container.NewTabItem("Preview", a.buildPreviewTab()),
+		container.NewTabItem("Overlay", a.buildPreviewTab()),
 		container.NewTabItem("Gunters", a.buildGuntersTab()),
 		container.NewTabItem("Custom Users", a.buildCustomUsersTab()),
 		container.NewTabItem("Log", a.buildLogTab()),

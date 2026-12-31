@@ -65,6 +65,18 @@ func (a *App) buildPreviewTab() fyne.CanvasObject {
 		_ = config.Save(a.cfg)
 	}
 
+	a.overlayURLEntry = widget.NewEntry()
+	a.overlayURLEntry.Disable()
+	a.overlayURLEntry.SetPlaceHolder("Overlay URL...")
+
+	copyURLBtn := widget.NewButton("Copy URL", func() {
+		a.mainWindow.Clipboard().SetContent(a.overlayURLEntry.Text)
+	})
+	overlayURLRow := container.NewBorder(nil, nil, nil, copyURLBtn, a.overlayURLEntry)
+
+	overlayNote := widget.NewLabel("The overlay server starts automatically with the app, and EventSub connects automatically after authentication. In OBS use this URL as a Browser Source (not Local file). If OBS was already open before the app started, refresh the source once; after that it reconnects automatically.")
+	overlayNote.Wrapping = fyne.TextWrapWord
+
 	a.previewCountLbl = widget.NewLabel("Preview images: 0")
 	a.previewCountSlider = widget.NewSlider(0, 200)
 	a.previewCountSlider.Value = 0
@@ -115,6 +127,10 @@ func (a *App) buildPreviewTab() fyne.CanvasObject {
 		a.previewCountSlider,
 		widget.NewSeparator(),
 		container.NewGridWithColumns(2, clearPreviewBtn, resetDefaultsBtn),
+		widget.NewSeparator(),
+		boldLabel("Overlay"),
+		overlayURLRow,
+		overlayNote,
 	)
 
 	return container.NewVScroll(content)
