@@ -18,11 +18,19 @@ import (
 )
 
 type SavedImage struct {
-	X        float64 `json:"x"`
-	Y        float64 `json:"y"`
-	Size     float64 `json:"size"`
-	Rotation float64 `json:"rotation"`
-	User     string  `json:"user,omitempty"`
+	X          float64 `json:"x"`
+	Y          float64 `json:"y"`
+	Size       float64 `json:"size"`
+	Rotation   float64 `json:"rotation"`
+	User       string  `json:"user,omitempty"`
+	Offset     float64 `json:"offset,omitempty"`
+	SizeFactor float64 `json:"size_factor,omitempty"`
+	BaseSize   float64 `json:"base_size,omitempty"`
+	IsGIF      bool    `json:"is_gif,omitempty"`
+	CenterX    float64 `json:"center_x,omitempty"`
+	CenterY    float64 `json:"center_y,omitempty"`
+	Centered   bool    `json:"centered,omitempty"`
+	Order      int     `json:"order,omitempty"`
 }
 
 type CustomUser struct {
@@ -47,6 +55,8 @@ type Server struct {
 	sseClients            map[chan []byte]bool
 	savedImagesFile       string
 	customUsersFile       string
+	gifMu                 sync.Mutex
+	gifCache              map[string]cachedGIF
 	onLog                 func(string)
 	onClear               func()
 	onCountChanged        func(int)
@@ -59,6 +69,7 @@ func New(cfg *config.Config) *Server {
 		sseClients:      make(map[chan []byte]bool),
 		savedImagesFile: "data/saved_images.json",
 		customUsersFile: "data/custom_users.json",
+		gifCache:        make(map[string]cachedGIF),
 	}
 	o.loadCustomUsers()
 	return o
@@ -207,8 +218,15 @@ func (o *Server) imageFileForUser(username string) string {
 	return o.cfg.ImageFile
 }
 
+func isGIFFile(path string) bool {
+	return strings.HasSuffix(strings.ToLower(path), ".gif")
+}
+
 func (o *Server) redrawSavedImages() {
 	o.savedImagesMu.Lock()
+	for i := range o.savedImages {
+		o.savedImages[i].IsGIF = isGIFFile(o.imageFileForUser(o.savedImages[i].User))
+	}
 	images := make([]SavedImage, len(o.savedImages))
 	copy(images, o.savedImages)
 	o.savedImagesMu.Unlock()
@@ -230,28 +248,39 @@ func (o *Server) loadSavedImages() {
 	o.savedImagesMu.Lock()
 	defer o.savedImagesMu.Unlock()
 	json.Unmarshal(data, &o.savedImages)
+	backfillImageMetadata(o.savedImages)
+	for i := range o.savedImages {
+		o.savedImages[i].IsGIF = isGIFFile(o.imageFileForUser(o.savedImages[i].User))
+	}
 }
 
-func (o *Server) appendSavedImage(img SavedImage) {
-	o.savedImagesMu.Lock()
-	o.savedImages = append(o.savedImages, img)
-	data, _ := json.MarshalIndent(o.savedImages, "", "  ")
-	o.savedImagesMu.Unlock()
-	os.WriteFile(o.savedImagesFile, data, 0644)
-
-	fileData, err := os.ReadFile(o.savedImagesFile)
-	if err == nil {
-		var images []SavedImage
-		if json.Unmarshal(fileData, &images) == nil {
-			if o.onCountChanged != nil {
-				o.onCountChanged(len(images))
-			}
-			return
+func backfillImageMetadata(images []SavedImage) {
+	for i := range images {
+		if images[i].Order <= 0 {
+			images[i].Order = i + 1
 		}
 	}
-	if o.onCountChanged != nil {
-		o.onCountChanged(o.SavedImageCount())
+}
+
+func (o *Server) addSavedImage(userName string) SavedImage {
+	o.savedImagesMu.Lock()
+	scale := o.cfg.PreviewScale
+	if scale == 0 {
+		scale = 1.0
 	}
+	img := o.computeImageDataForExisting(o.savedImages, scale)
+	img.User = userName
+	img.IsGIF = isGIFFile(o.imageFileForUser(userName))
+	o.savedImages = append(o.savedImages, img)
+	data, _ := json.MarshalIndent(o.savedImages, "", "  ")
+	count := len(o.savedImages)
+	o.savedImagesMu.Unlock()
+
+	_ = os.WriteFile(o.savedImagesFile, data, 0644)
+	if o.onCountChanged != nil {
+		o.onCountChanged(count)
+	}
+	return img
 }
 
 func (o *Server) ClearSavedImages() {
@@ -270,7 +299,7 @@ func (o *Server) SavedImageCount() int {
 	return len(o.savedImages)
 }
 
-func (o *Server) computeImageData() SavedImage {
+func (o *Server) overlayDimensions() (float64, float64) {
 	vw := float64(o.cfg.OverlayWidth)
 	vh := float64(o.cfg.OverlayHeight)
 	if vw == 0 {
@@ -279,55 +308,562 @@ func (o *Server) computeImageData() SavedImage {
 	if vh == 0 {
 		vh = 1080
 	}
+	return vw, vh
+}
 
+func (o *Server) sizeVariationRange() (float64, float64) {
 	varSizeMin := o.cfg.SizeVariationMin
 	varSizeMax := o.cfg.SizeVariationMax
 	if varSizeMin == 0 && varSizeMax == 0 {
-		varSizeMin = 0.7
-		varSizeMax = 1.3
-	} else if varSizeMin == 0 {
+		return 0.7, 1.3
+	}
+	if varSizeMin == 0 {
 		varSizeMin = 0.25
-	} else if varSizeMax == 0 {
+	}
+	if varSizeMax == 0 {
 		varSizeMax = 3.0
 	}
+	return varSizeMin, varSizeMax
+}
 
-	edge := rand.Intn(4)
+const (
+	maxOverlapFraction   = 0.55
+	unifiedSizeSlope     = 0.20
+	unifiedSizeMaxFactor = 1.80
+	unifiedLateralWeight = 0.90
+	unifiedSearchRadius  = 4.0
+	visibleImageExtent   = 0.55
+	minVisibleOverlap    = 0.28
+	minVisibleOutside    = 0.12
+	minSupportArea       = 0.65
+	minStackSizeFactor   = 1.03
+	maxStackSizeFactor   = 1.07
+)
+
+func randomVariation(minVariation, maxVariation float64) float64 {
+	return minVariation + rand.Float64()*(maxVariation-minVariation)
+}
+
+func clamp(value, minValue, maxValue float64) float64 {
+	if maxValue < minValue {
+		return minValue
+	}
+	if value < minValue {
+		return minValue
+	}
+	if value > maxValue {
+		return maxValue
+	}
+	return value
+}
+
+func edgeFromRotation(rotation float64) int {
+	switch rotation {
+	case 180:
+		return 0
+	case -90:
+		return 1
+	case 0:
+		return 2
+	case 90:
+		return 3
+	default:
+		return 2
+	}
+}
+
+func rotationForEdge(edge int) float64 {
+	switch edge {
+	case 0:
+		return 180
+	case 1:
+		return -90
+	case 3:
+		return 90
+	default:
+		return 0
+	}
+}
+
+func positionOnEdge(edge int, center, size, vw, vh float64) (float64, float64) {
+	switch edge {
+	case 0: // Top edge Ã¢â‚¬â€ top of image faces down (center)
+		return center - size/2, 0
+	case 1: // Right edge Ã¢â‚¬â€ top of image faces left (center)
+		return vw - size, center - size/2
+	case 2: // Bottom edge Ã¢â‚¬â€ top of image faces up (center)
+		return center - size/2, vh - size
+	default: // Left edge Ã¢â‚¬â€ top of image faces right (center)
+		return 0, center - size/2
+	}
+}
+
+func randomEdge(vw, vh float64) int {
+	total := 2 * (vw + vh)
+	r := rand.Float64() * total
+	switch {
+	case r < vw:
+		return 0
+	case r < vw+vh:
+		return 1
+	case r < 2*vw+vh:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func randomPlacement(vw, vh, baseSize, minVariation, maxVariation float64) SavedImage {
+	edge := randomEdge(vw, vh)
+	size := baseSize * randomVariation(minVariation, maxVariation)
+	edgeLen := vw
+	if edge == 1 || edge == 3 {
+		edgeLen = vh
+	}
+	center := edgeLen / 2
+	if edgeLen > size {
+		center = size/2 + rand.Float64()*(edgeLen-size)
+	}
+	x, y := positionOnEdge(edge, center, size, vw, vh)
+	return SavedImage{X: x, Y: y, Size: size, Rotation: rotationForEdge(edge)}
+}
+
+type imageRect struct {
+	left, top, right, bottom float64
+}
+
+func imageBounds(img SavedImage, vw, vh float64) imageRect {
+	size := img.Size
+	if img.Centered {
+		radians := img.Rotation * math.Pi / 180
+		half := size / 2 * (math.Abs(math.Cos(radians)) + math.Abs(math.Sin(radians)))
+		return imageRect{
+			left:   img.CenterX - half,
+			top:    img.CenterY - half,
+			right:  img.CenterX + half,
+			bottom: img.CenterY + half,
+		}
+	}
+	switch edgeFromRotation(img.Rotation) {
+	case 0: // Top edge (rotation 180)
+		top := img.Offset
+		return imageRect{left: img.X, top: top, right: img.X + size, bottom: top + size}
+	case 1: // Right edge (rotation -90)
+		left := vw - size - img.Offset
+		return imageRect{left: left, top: img.Y, right: left + size, bottom: img.Y + size}
+	case 2: // Bottom edge (rotation 0)
+		top := vh - size - img.Offset
+		return imageRect{left: img.X, top: top, right: img.X + size, bottom: top + size}
+	default: // Left edge (rotation 90)
+		left := img.Offset
+		return imageRect{left: left, top: img.Y, right: left + size, bottom: img.Y + size}
+	}
+}
+
+func overlapArea(a, b imageRect) float64 {
+	width := math.Min(a.right, b.right) - math.Max(a.left, b.left)
+	height := math.Min(a.bottom, b.bottom) - math.Max(a.top, b.top)
+	if width <= 0 || height <= 0 {
+		return 0
+	}
+	return width * height
+}
+
+// overlapsTooMuch reports whether any existing image covers more than the
+// allowed fraction of the candidate image's area.
+func overlapsTooMuch(candidate SavedImage, existing []SavedImage, vw, vh float64) bool {
+	bounds := imageBounds(candidate, vw, vh)
+	area := math.Max(0, bounds.right-bounds.left) * math.Max(0, bounds.bottom-bounds.top)
+	if area <= 0 {
+		return true
+	}
+	maxOverlap := area * maxOverlapFraction
+	for _, other := range existing {
+		if overlapArea(bounds, imageBounds(other, vw, vh)) > maxOverlap+1e-9 {
+			return true
+		}
+	}
+	return false
+}
+
+func isSupporting(candidate, other SavedImage, vw, vh float64) bool {
+	if candidate.Offset <= 1e-6 || other.Offset >= candidate.Offset {
+		return false
+	}
+	supportEnd := other.Offset + other.Size*visibleImageExtent
+	overlap := supportEnd - candidate.Offset
+	if overlap < candidate.Size*minVisibleOverlap {
+		return false
+	}
+	candidateEnd := candidate.Offset + candidate.Size*visibleImageExtent
+	visibleOutside := candidateEnd - supportEnd
+	if visibleOutside < candidate.Size*minVisibleOutside {
+		return false
+	}
+	bounds := imageBounds(candidate, vw, vh)
+	otherBounds := imageBounds(other, vw, vh)
+	area := math.Max(0, bounds.right-bounds.left) * math.Max(0, bounds.bottom-bounds.top)
+	if area <= 0 {
+		return false
+	}
+	return overlapArea(bounds, otherBounds) >= area*minSupportArea
+}
+
+func candidateOverlapAllowed(candidate, other SavedImage, edge int, vw, vh float64) bool {
+	bounds := imageBounds(candidate, vw, vh)
+	otherBounds := imageBounds(other, vw, vh)
+	area := math.Max(0, bounds.right-bounds.left) * math.Max(0, bounds.bottom-bounds.top)
+	if area <= 0 {
+		return false
+	}
+	overlap := overlapArea(bounds, otherBounds)
+	if overlap <= area*maxOverlapFraction+1e-9 {
+		return true
+	}
+	return isSupporting(candidate, other, vw, vh)
+}
+
+func unifiedSizeFalloff(baseUnit, offset float64) float64 {
+	if baseUnit <= 0 {
+		return 1
+	}
+	factor := 1 + unifiedSizeSlope*(offset/baseUnit)
+	if factor < 1 {
+		factor = 1
+	}
+	if factor > unifiedSizeMaxFactor {
+		factor = unifiedSizeMaxFactor
+	}
+	return factor
+}
+
+func unifiedImageSize(baseUnit, sizeFactor, offset float64) float64 {
+	return baseUnit * sizeFactor * unifiedSizeFalloff(baseUnit, offset)
+}
+
+func supportedByExisting(candidate SavedImage, existing []SavedImage, vw, vh float64) bool {
+	if candidate.Offset <= 1e-6 {
+		return true
+	}
+	for _, other := range existing {
+		if isSupporting(candidate, other, vw, vh) {
+			return true
+		}
+	}
+	return false
+}
+
+func centeredPosition(edge int, along, offset, size, vw, vh float64) (float64, float64) {
+	switch edge {
+	case 0: // Top
+		return along, offset + size/2
+	case 1: // Right
+		return vw - offset - size/2, along
+	case 2: // Bottom
+		return along, vh - offset - size/2
+	default: // Left
+		return offset + size/2, along
+	}
+}
+
+func placementEdgeAndAnchor(index int, vw, vh float64) (int, float64) {
+	total := 2 * (vw + vh)
+	position := math.Mod(float64(index+1)*0.6180339887498949, 1.0)
+	distance := position * total
+	switch {
+	case distance < vw:
+		return 0, distance
+	case distance < vw+vh:
+		return 1, distance - vw
+	case distance < 2*vw+vh:
+		return 2, distance - vw - vh
+	default:
+		return 3, distance - 2*vw - vh
+	}
+}
+
+type placementEngine struct {
+	width, height float64
+	perimeter     float64
+	cell          float64
+	depth         float64
+	cols, rows    int
+	covered       [][]bool
+	rotations     [][]float64
+	front         []int
+}
+
+func newPlacementEngine(width, height float64) *placementEngine {
+	perimeter := 2 * (width + height)
+	dimScale := math.Min(width/1920, height/1080)
+	if dimScale <= 0 {
+		dimScale = 1
+	}
+	desiredCell := 8 * dimScale
+	cols := int(math.Round(perimeter / desiredCell))
+	if cols < 1 {
+		cols = 1
+	}
+	cell := perimeter / float64(cols)
+	depth := 130 * dimScale
+	rows := int(math.Ceil(depth / cell))
+	if rows < 1 {
+		rows = 1
+	}
+	covered := make([][]bool, cols)
+	rotations := make([][]float64, cols)
+	for i := range covered {
+		covered[i] = make([]bool, rows)
+		rotations[i] = make([]float64, rows)
+	}
+	return &placementEngine{
+		width:     width,
+		height:    height,
+		perimeter: perimeter,
+		cell:      cell,
+		depth:     depth,
+		cols:      cols,
+		rows:      rows,
+		covered:   covered,
+		rotations: rotations,
+		front:     make([]int, cols),
+	}
+}
+
+func (e *placementEngine) cover(p, tip, size, rotation float64) {
+	headH := 0.45 * size
+	reach := int(math.Ceil((0.4 * size) / e.cell))
+	mid := int(math.Round(p/e.cell - 0.5))
+	for i := -reach; i <= reach; i++ {
+		col := ((mid+i)%e.cols + e.cols) % e.cols
+		u := math.Abs((float64(mid+i)+0.5)*e.cell - p)
+		for row := 0; row < e.rows; row++ {
+			t := (tip - (float64(row)+0.5)*e.cell) / headH
+			if t >= 0 && t <= 1 && u <= 0.4*size*math.Sqrt(t) {
+				e.covered[col][row] = true
+				e.rotations[col][row] = rotation
+			}
+		}
+		for e.front[col] < e.rows && e.covered[col][e.front[col]] {
+			e.front[col]++
+		}
+	}
+}
+
+func (e *placementEngine) addExisting(images []SavedImage) {
+	for _, img := range images {
+		if !img.Centered {
+			continue
+		}
+		p, depth, ok := e.imagePerimeterPosition(img)
+		if !ok {
+			continue
+		}
+		e.cover(p, depth, img.Size, img.Rotation)
+	}
+}
+
+func (e *placementEngine) imagePerimeterPosition(img SavedImage) (float64, float64, bool) {
+	rotation := math.Mod(img.Rotation, 360)
+	if rotation < 0 {
+		rotation += 360
+	}
+	var p, depth float64
+	switch {
+	case rotation < 45 || rotation >= 315: // Bottom edge
+		p = 2*e.width + e.height - img.CenterX
+		depth = e.height - img.CenterY
+	case rotation < 135: // Left edge
+		p = e.perimeter - img.CenterY
+		depth = img.CenterX
+	case rotation < 225: // Top edge
+		p = img.CenterX
+		depth = img.CenterY
+	default: // Right edge
+		p = e.width + img.CenterY
+		depth = e.width - img.CenterX
+	}
+	p = math.Mod(p, e.perimeter)
+	if p < 0 {
+		p += e.perimeter
+	}
+	if depth < 0 {
+		depth = 0
+	}
+	return p, depth, true
+}
+
+func (e *placementEngine) onEdge(p, d float64) (float64, float64, float64) {
+	if p < e.width {
+		return p, d, 0
+	}
+	p -= e.width
+	if p < e.height {
+		return e.width - d, p, math.Pi / 2
+	}
+	p -= e.height
+	if p < e.width {
+		return e.width - p, e.height - d, math.Pi
+	}
+	p -= e.width
+	return d, e.height - p, -math.Pi / 2
+}
+
+func (e *placementEngine) cornerTilt(p float64) float64 {
+	cornerRange := math.Min(e.width, e.height) * 0.12
+	if cornerRange <= 0 {
+		return 0
+	}
+	const maxTilt = 10 * math.Pi / 180
+	var q, edgeLen float64
+	switch {
+	case p < e.width:
+		q, edgeLen = p, e.width
+	case p < e.width+e.height:
+		q, edgeLen = p-e.width, e.height
+	case p < 2*e.width+e.height:
+		q, edgeLen = p-e.width-e.height, e.width
+	default:
+		q, edgeLen = p-2*e.width-e.height, e.height
+	}
+	if q < cornerRange {
+		return -maxTilt * (1 - q/cornerRange)
+	}
+	if edgeLen-q < cornerRange {
+		return maxTilt * (1 - (edgeLen-q)/cornerRange)
+	}
+	return 0
+}
+
+func (e *placementEngine) place(sizeScale float64) (SavedImage, bool) {
+	open := make([]int, 0, e.cols)
+	for c := 0; c < e.cols; c++ {
+		if e.front[c] < e.rows {
+			open = append(open, c)
+		}
+	}
+	if len(open) == 0 {
+		return SavedImage{}, false
+	}
+
+	col := open[rand.Intn(len(open))]
+	other := open[rand.Intn(len(open))]
+	if e.front[other] < e.front[col] {
+		col = other
+	}
+
+	rawSize := 80 + rand.Float64()*40
+	if rand.Float64() < 0.25 {
+		rawSize = 140 + rand.Float64()*60
+	}
+	size := rawSize * sizeScale
+	p := (float64(col) + 0.5) * e.cell
+
+	under := e.rows
+	half := int(math.Round((0.2 * size) / e.cell))
+	for i := -half; i <= half; i++ {
+		c := ((col+i)%e.cols + e.cols) % e.cols
+		if e.front[c] < under {
+			under = e.front[c]
+		}
+	}
+
+	headH := 0.45 * size
+	tip := math.Max(headH, float64(under)*e.cell+headH*(0.62+0.26*rand.Float64()))
+	centerX, centerY, _ := e.onEdge(p, tip)
+
+	inherited := false
+	rotation := 0.0
+	if under > 0 {
+		supportRow := under - 1
+		if supportRow >= 0 && supportRow < e.rows && e.covered[col][supportRow] {
+			rotation = e.rotations[col][supportRow]
+			inherited = true
+		}
+	}
+	if !inherited {
+		_, _, angle := e.onEdge(p, tip)
+		angle += math.Pi + e.cornerTilt(p) + (rand.Float64()*2-1)*0.1
+		rotation = math.Mod(angle*180/math.Pi, 360)
+		if rotation < 0 {
+			rotation += 360
+		}
+	}
+	e.cover(p, tip, size, rotation)
+	return SavedImage{
+		Size:     size,
+		Rotation: rotation,
+		BaseSize: rawSize,
+		CenterX:  centerX,
+		CenterY:  centerY,
+		Centered: true,
+	}, true
+}
+
+func (o *Server) placementSizeScale(vw, vh, scale float64) float64 {
+	if scale <= 0 {
+		scale = 1
+	}
+	minVar, maxVar := o.sizeVariationRange()
+	averageVariation := (minVar + maxVar) / 2
+	dimScale := math.Min(vw/1920, vh/1080)
+	if dimScale <= 0 {
+		dimScale = 1
+	}
+	return scale * 1.3 * dimScale * averageVariation
+}
+
+func placeImage(existing []SavedImage, vw, vh, sizeScale float64) (SavedImage, bool) {
+	engine := newPlacementEngine(vw, vh)
+	engine.addExisting(existing)
+	return engine.place(sizeScale)
+}
+
+func (o *Server) computeImageDataForExisting(existing []SavedImage, scale float64) SavedImage {
+	if scale <= 0 {
+		scale = 1.0
+	}
+	vw, vh := o.overlayDimensions()
+	minVar, maxVar := o.sizeVariationRange()
+	baseUnit := math.Min(vw, vh) * 0.10 * scale
+
+	nextOrder := 1
+	for _, img := range existing {
+		if img.Order >= nextOrder {
+			nextOrder = img.Order + 1
+		}
+	}
+
+	var img SavedImage
+	if o.cfg.ClusteringEnabled {
+		sizeScale := o.placementSizeScale(vw, vh, scale)
+		if placed, ok := placeImage(existing, vw, vh, sizeScale); ok {
+			img = placed
+		} else {
+			img = randomPlacement(vw, vh, baseUnit, minVar, maxVar)
+		}
+	} else {
+		img = randomPlacement(vw, vh, baseUnit, minVar, maxVar)
+	}
+	img.Order = nextOrder
+	return img
+}
+
+func (o *Server) computeImageData() SavedImage {
+	o.savedImagesMu.Lock()
+	existing := make([]SavedImage, len(o.savedImages))
+	copy(existing, o.savedImages)
+	o.savedImagesMu.Unlock()
+
 	scale := o.cfg.PreviewScale
 	if scale == 0 {
 		scale = 1.0
 	}
-	baseSize := math.Min(vw, vh) * 0.10 * scale
-	sizeVariation := varSizeMin + rand.Float64()*(varSizeMax-varSizeMin)
-	size := baseSize * sizeVariation
-
-	var x, y, rotation float64
-
-	switch edge {
-	case 0: // Top edge — top of image faces down (center)
-		x = rand.Float64() * (vw - size)
-		y = 0
-		rotation = 180
-	case 1: // Right edge — top of image faces left (center)
-		x = vw - size
-		y = rand.Float64() * (vh - size)
-		rotation = -90
-	case 2: // Bottom edge — top of image faces up (center)
-		x = rand.Float64() * (vw - size)
-		y = vh - size
-		rotation = 0
-	case 3: // Left edge — top of image faces right (center)
-		x = 0
-		y = rand.Float64() * (vh - size)
-		rotation = 90
-	}
-
-	return SavedImage{X: x, Y: y, Size: size, Rotation: rotation}
+	return o.computeImageDataForExisting(existing, scale)
 }
 
 func (o *Server) BroadcastRedeem(userName string) {
-	img := o.computeImageData()
-	img.User = userName
-	o.appendSavedImage(img)
+	img := o.addSavedImage(userName)
 	o.broadcastSSE(map[string]interface{}{
 		"type":  "redeem",
 		"user":  userName,
@@ -363,54 +899,60 @@ func (o *Server) RemoveLatestSavedImage() bool {
 	return true
 }
 
-func (o *Server) computePreviewImageData(scale float64) SavedImage {
-	vw := float64(o.cfg.OverlayWidth)
-	vh := float64(o.cfg.OverlayHeight)
-	if vw == 0 {
-		vw = 1920
+func (o *Server) resizeImages(images []SavedImage, scale float64) {
+	if len(images) == 0 {
+		return
 	}
-	if vh == 0 {
-		vh = 1080
+	if scale <= 0 {
+		scale = 1.0
 	}
-
-	varSizeMin := o.cfg.SizeVariationMin
-	varSizeMax := o.cfg.SizeVariationMax
-	if varSizeMin == 0 && varSizeMax == 0 {
-		varSizeMin = 0.7
-		varSizeMax = 1.3
-	} else if varSizeMin == 0 {
-		varSizeMin = 0.25
-	} else if varSizeMax == 0 {
-		varSizeMax = 3.0
-	}
-
-	edge := rand.Intn(4)
+	vw, vh := o.overlayDimensions()
+	minVariation, maxVariation := o.sizeVariationRange()
 	baseSize := math.Min(vw, vh) * 0.10 * scale
-	sizeVariation := varSizeMin + rand.Float64()*(varSizeMax-varSizeMin)
-	size := baseSize * sizeVariation
 
-	var x, y, rotation float64
+	for i := range images {
+		img := &images[i]
+		oldSize := img.Size
 
-	switch edge {
-	case 0: // Top edge — top of image faces down (center)
-		x = rand.Float64() * (vw - size)
-		y = 0
-		rotation = 180
-	case 1: // Right edge — top of image faces left (center)
-		x = vw - size
-		y = rand.Float64() * (vh - size)
-		rotation = -90
-	case 2: // Bottom edge — top of image faces up (center)
-		x = rand.Float64() * (vw - size)
-		y = vh - size
-		rotation = 0
-	case 3: // Left edge — top of image faces right (center)
-		x = 0
-		y = rand.Float64() * (vh - size)
-		rotation = 90
+		if img.Centered {
+			if img.BaseSize > 0 {
+				img.Size = img.BaseSize * o.placementSizeScale(vw, vh, scale)
+				continue
+			}
+			sizeFactor := img.SizeFactor
+			if sizeFactor <= 0 {
+				sizeFactor = randomVariation(minVariation, maxVariation)
+				img.SizeFactor = sizeFactor
+			}
+			img.Size = unifiedImageSize(baseSize, sizeFactor, img.Offset)
+			continue
+		}
+
+		size := baseSize * randomVariation(minVariation, maxVariation)
+		img.Size = size
+
+		edge := edgeFromRotation(img.Rotation)
+		edgeLen := vw
+		if edge == 1 || edge == 3 {
+			edgeLen = vh
+		}
+		var center float64
+		if edge == 1 || edge == 3 {
+			center = img.Y + oldSize/2
+		} else {
+			center = img.X + oldSize/2
+		}
+		if edgeLen > size {
+			center = clamp(center, size/2, edgeLen-size/2)
+		} else {
+			center = edgeLen / 2
+		}
+		if edge == 1 || edge == 3 {
+			img.Y = center - size/2
+		} else {
+			img.X = center - size/2
+		}
 	}
-
-	return SavedImage{X: x, Y: y, Size: size, Rotation: rotation}
 }
 
 func (o *Server) SetPreviewCount(targetCount int, scale float64) {
@@ -419,12 +961,14 @@ func (o *Server) SetPreviewCount(targetCount int, scale float64) {
 
 	if targetCount > current {
 		for i := current; i < targetCount; i++ {
-			img := o.computePreviewImageData(scale)
+			img := o.computeImageDataForExisting(o.previewImages, scale)
+			img.IsGIF = isGIFFile(o.imageFileForUser(""))
 			o.previewImages = append(o.previewImages, img)
 			o.previewImagesMu.Unlock()
 			o.broadcastSSE(map[string]interface{}{
 				"type":  "preview-add",
 				"image": img,
+				"rev":   time.Now().UnixNano(),
 			})
 			o.previewImagesMu.Lock()
 		}
@@ -437,6 +981,7 @@ func (o *Server) SetPreviewCount(targetCount int, scale float64) {
 			o.broadcastSSE(map[string]interface{}{
 				"type":   "preview-load",
 				"images": o.previewImages,
+				"rev":    time.Now().UnixNano(),
 			})
 		}
 	}
@@ -456,37 +1001,11 @@ func (o *Server) RecalculatePreviewSizes() {
 		return
 	}
 
-	vw := float64(o.cfg.OverlayWidth)
-	vh := float64(o.cfg.OverlayHeight)
-	if vw == 0 {
-		vw = 1920
-	}
-	if vh == 0 {
-		vh = 1080
-	}
-
 	scale := o.cfg.PreviewScale
 	if scale == 0 {
 		scale = 1.0
 	}
-
-	varSizeMin := o.cfg.SizeVariationMin
-	varSizeMax := o.cfg.SizeVariationMax
-	if varSizeMin == 0 && varSizeMax == 0 {
-		varSizeMin = 0.7
-		varSizeMax = 1.3
-	} else if varSizeMin == 0 {
-		varSizeMin = 0.25
-	} else if varSizeMax == 0 {
-		varSizeMax = 3.0
-	}
-
-	baseSize := math.Min(vw, vh) * 0.10 * scale
-
-	for i := range o.previewImages {
-		sizeVariation := varSizeMin + rand.Float64()*(varSizeMax-varSizeMin)
-		o.previewImages[i].Size = baseSize * sizeVariation
-	}
+	o.resizeImages(o.previewImages, scale)
 
 	images := make([]SavedImage, len(o.previewImages))
 	copy(images, o.previewImages)
@@ -495,7 +1014,43 @@ func (o *Server) RecalculatePreviewSizes() {
 	o.broadcastSSE(map[string]interface{}{
 		"type":   "preview-redraw",
 		"images": images,
+		"rev":    time.Now().UnixNano(),
 	})
+}
+
+// BroadcastImageChanged redraws all currently displayed images so a changed
+// default image file is picked up immediately instead of using a cached copy.
+func (o *Server) BroadcastImageChanged() {
+	o.savedImagesMu.Lock()
+	for i := range o.savedImages {
+		o.savedImages[i].IsGIF = isGIFFile(o.imageFileForUser(o.savedImages[i].User))
+	}
+	saved := make([]SavedImage, len(o.savedImages))
+	copy(saved, o.savedImages)
+	o.savedImagesMu.Unlock()
+	if len(saved) > 0 {
+		o.broadcastSSE(map[string]interface{}{
+			"type":   "saved-redraw",
+			"images": saved,
+			"rev":    time.Now().UnixNano(),
+		})
+	}
+
+	o.previewImagesMu.Lock()
+	isGif := isGIFFile(o.imageFileForUser(""))
+	for i := range o.previewImages {
+		o.previewImages[i].IsGIF = isGif
+	}
+	preview := make([]SavedImage, len(o.previewImages))
+	copy(preview, o.previewImages)
+	o.previewImagesMu.Unlock()
+	if len(preview) > 0 {
+		o.broadcastSSE(map[string]interface{}{
+			"type":   "preview-redraw",
+			"images": preview,
+			"rev":    time.Now().UnixNano(),
+		})
+	}
 }
 
 func (o *Server) RecalculateSavedSizes() {
@@ -505,37 +1060,11 @@ func (o *Server) RecalculateSavedSizes() {
 		return
 	}
 
-	vw := float64(o.cfg.OverlayWidth)
-	vh := float64(o.cfg.OverlayHeight)
-	if vw == 0 {
-		vw = 1920
-	}
-	if vh == 0 {
-		vh = 1080
-	}
-
-	varSizeMin := o.cfg.SizeVariationMin
-	varSizeMax := o.cfg.SizeVariationMax
-	if varSizeMin == 0 && varSizeMax == 0 {
-		varSizeMin = 0.7
-		varSizeMax = 1.3
-	} else if varSizeMin == 0 {
-		varSizeMin = 0.25
-	} else if varSizeMax == 0 {
-		varSizeMax = 3.0
-	}
-
-	baseSize := math.Min(vw, vh) * 0.10
-
 	scale := o.cfg.PreviewScale
 	if scale == 0 {
 		scale = 1.0
 	}
-
-	for i := range o.savedImages {
-		sizeVariation := varSizeMin + rand.Float64()*(varSizeMax-varSizeMin)
-		o.savedImages[i].Size = baseSize * scale * sizeVariation
-	}
+	o.resizeImages(o.savedImages, scale)
 
 	data, _ := json.MarshalIndent(o.savedImages, "", "  ")
 	images := make([]SavedImage, len(o.savedImages))
@@ -609,6 +1138,8 @@ func (o *Server) Start() {
 	mux.HandleFunc("/", o.serveOverlay)
 	mux.HandleFunc("/events", o.handleSSE)
 	mux.HandleFunc("/image", o.serveImage)
+	mux.HandleFunc("/gif-info", o.serveGIFInfo)
+	mux.HandleFunc("/gif-sheet", o.serveGIFSheet)
 
 	port := o.cfg.Port
 	if port == 0 {
@@ -645,6 +1176,9 @@ func (o *Server) serveOverlay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
 	fmt.Fprintf(w, overlayHTML, width, height)
 }
 
@@ -768,6 +1302,129 @@ const overlayHTML = `<!DOCTYPE html>
         const eventSource = new EventSource('/events');
         let previewCounter = 0;
         const aspectCache = new Map();
+        const gifAssets = new Map();
+        const gifInstances = new Map();
+
+        function getGIFAsset(parent, user, rev) {
+            const key = parent.id + '|' + (user || '');
+            let asset = gifAssets.get(key);
+            if (asset) {
+                return asset;
+            }
+            asset = {
+                ready: false,
+                failed: false,
+                sheet: null,
+                frames: [],
+                duration: 0,
+                width: 0,
+                height: 0,
+                listeners: []
+            };
+            let infoURL = '/gif-info';
+            if (user) {
+                infoURL += '?user=' + encodeURIComponent(user);
+            }
+            fetch(infoURL)
+                .then(function(resp) {
+                    if (!resp.ok) {
+                        throw new Error('gif info failed');
+                    }
+                    return resp.json();
+                })
+                .then(function(info) {
+                    return new Promise(function(resolve, reject) {
+                        const sheet = new Image();
+                        sheet.onload = function() {
+                            resolve({ sheet: sheet, info: info });
+                        };
+                        sheet.onerror = reject;
+                        let sheetURL = '/gif-sheet';
+                        const params = [];
+                        if (user) {
+                            params.push('user=' + encodeURIComponent(user));
+                        }
+                        if (rev) {
+                            params.push('v=' + encodeURIComponent(rev));
+                        }
+                        if (params.length) {
+                            sheetURL += '?' + params.join('&');
+                        }
+                        sheet.src = sheetURL;
+                    });
+                })
+                .then(function(result) {
+                    asset.sheet = result.sheet;
+                    asset.frames = result.info.frames || [];
+                    asset.duration = result.info.duration || 1;
+                    asset.width = result.info.width;
+                    asset.height = result.info.height;
+                    asset.ready = true;
+                    const listeners = asset.listeners;
+                    asset.listeners = [];
+                    listeners.forEach(function(fn) { fn(null); });
+                })
+                .catch(function() {
+                    asset.failed = true;
+                    const listeners = asset.listeners;
+                    asset.listeners = [];
+                    listeners.forEach(function(fn) { fn(new Error('gif load failed')); });
+                });
+            gifAssets.set(key, asset);
+            return asset;
+        }
+
+        function clearGIFAssetsFor(parent) {
+            const prefix = parent.id + '|';
+            Array.from(gifAssets.keys()).forEach(function(key) {
+                if (key.indexOf(prefix) === 0) {
+                    gifAssets.delete(key);
+                }
+            });
+        }
+
+        function currentGIFFrame(asset, now) {
+            if (!asset.duration || !asset.frames.length) {
+                return null;
+            }
+            let t = now %% asset.duration;
+            if (t < 0) {
+                t += asset.duration;
+            }
+            let acc = 0;
+            for (let i = 0; i < asset.frames.length; i++) {
+                acc += asset.frames[i].delay;
+                if (t < acc) {
+                    return asset.frames[i];
+                }
+            }
+            return asset.frames[asset.frames.length - 1];
+        }
+
+        let lastGIFDraw = 0;
+        function renderGIFFrames(now) {
+            if (!now || now - lastGIFDraw >= 30) {
+                lastGIFDraw = now || 0;
+                gifInstances.forEach(function(inst) {
+                    const asset = inst.asset;
+                    if (!asset.ready || !asset.sheet) {
+                        return;
+                    }
+                    const frame = currentGIFFrame(asset, now || performance.now());
+                    if (!frame) {
+                        return;
+                    }
+                    inst.ctx.clearRect(0, 0, inst.canvas.width, inst.canvas.height);
+                    inst.ctx.drawImage(
+                        asset.sheet,
+                        frame.x, frame.y, frame.w, frame.h,
+                        0, 0, inst.canvas.width, inst.canvas.height
+                    );
+                });
+            }
+            requestAnimationFrame(renderGIFFrames);
+        }
+        requestAnimationFrame(renderGIFFrames);
 
         function imageURL(user, rev) {
             let url = '/image';
@@ -792,25 +1449,53 @@ const overlayHTML = `<!DOCTYPE html>
 
         function positionElement(el, data, dims) {
             const vw = document.body.clientWidth;
+            if (data.centered) {
+                const cx = Number(data.center_x) || 0;
+                const cy = Number(data.center_y) || 0;
+                el.style.left = (cx - dims.w / 2) + 'px';
+                el.style.top = (cy - dims.h / 2) + 'px';
+                el.style.transform = 'rotate(' + data.rotation + 'deg)';
+                return;
+            }
+            const offset = Number(data.offset) || 0;
             if (data.rotation === 0) {
                 el.style.left = data.x + 'px';
-                el.style.bottom = '0px';
+                el.style.bottom = offset + 'px';
             } else if (data.rotation === 180) {
                 el.style.left = data.x + 'px';
-                el.style.top = '0px';
+                el.style.top = offset + 'px';
             } else if (data.rotation === -90) {
-                el.style.left = (vw - (dims.w + dims.h) / 2) + 'px';
+                el.style.left = (vw - (dims.w + dims.h) / 2 - offset) + 'px';
                 el.style.top = (data.y + (dims.w - dims.h) / 2) + 'px';
             } else if (data.rotation === 90) {
-                el.style.left = ((dims.h - dims.w) / 2) + 'px';
+                el.style.left = ((dims.h - dims.w) / 2 + offset) + 'px';
                 el.style.top = (data.y + (dims.w - dims.h) / 2) + 'px';
             }
             el.style.transform = 'rotate(' + data.rotation + 'deg)';
         }
 
-        function addInstance(parent, data, fade, rev) {
+        function applyFade(el, fade) {
+            if (fade) {
+                el.style.opacity = '0';
+                el.style.transition = 'opacity 0.3s ease-out';
+                requestAnimationFrame(function() { el.style.opacity = '1'; });
+            } else {
+                el.style.opacity = '1';
+            }
+        }
+
+        function applyZIndex(el, data) {
+            let zIndex = Math.round(10000 - data.size);
+            const order = Number(data.order) || 0;
+            if (order > 0) {
+                // Newer images sit below older images everywhere, including in hills.
+                zIndex = 100000 - order;
+            }
+            el.style.zIndex = zIndex;
+        }
+
+        function addImageInstance(parent, data, fade, rev, url) {
             const img = document.createElement('img');
-            const url = imageURL(data.user, rev);
             img.className = 'floating-image';
             img.style.pointerEvents = 'none';
             img.style.userSelect = 'none';
@@ -831,22 +1516,65 @@ const overlayHTML = `<!DOCTYPE html>
                 }
             };
             img.src = url;
+            applyFade(img, fade);
+            applyZIndex(img, data);
+            parent.appendChild(img);
+        }
 
-            if (fade) {
-                img.style.opacity = '0';
-                img.style.transition = 'opacity 0.3s ease-out';
-                requestAnimationFrame(function() { img.style.opacity = '1'; });
-            } else {
-                img.style.opacity = '1';
+        function addInstance(parent, data, fade, rev) {
+            const url = imageURL(data.user, rev);
+            if (!data.is_gif) {
+                addImageInstance(parent, data, fade, rev, url);
+                return;
             }
 
-            img.style.zIndex = Math.round(10000 - data.size);
-            parent.appendChild(img);
+            const canvas = document.createElement('canvas');
+            canvas.className = 'floating-image';
+            canvas.style.pointerEvents = 'none';
+            canvas.style.userSelect = 'none';
+
+            const asset = getGIFAsset(parent, data.user, rev);
+            function layoutGIF() {
+                const aspect = asset.height > 0 ? asset.width / asset.height : 1;
+                const dims = getDisplaySize(data.size, aspect);
+                canvas.width = Math.max(1, Math.round(dims.w));
+                canvas.height = Math.max(1, Math.round(dims.h));
+                canvas.style.width = dims.w + 'px';
+                canvas.style.height = dims.h + 'px';
+                positionElement(canvas, data, dims);
+            }
+            layoutGIF();
+
+            const ctx = canvas.getContext('2d');
+            gifInstances.set(canvas, { canvas: canvas, ctx: ctx, asset: asset, data: data });
+            if (!asset.ready) {
+                asset.listeners.push(function(err) {
+                    if (err) {
+                        if (canvas.parentNode) {
+                            canvas.parentNode.removeChild(canvas);
+                        }
+                        gifInstances.delete(canvas);
+                        addImageInstance(parent, data, fade, rev, url);
+                        return;
+                    }
+                    if (canvas.isConnected) {
+                        layoutGIF();
+                    }
+                });
+            }
+
+            applyFade(canvas, fade);
+            applyZIndex(canvas, data);
+            parent.appendChild(canvas);
         }
 
         function clearContainer(target) {
             while (target.firstChild) {
-                target.removeChild(target.firstChild);
+                const child = target.firstChild;
+                if (gifInstances.has(child)) {
+                    gifInstances.delete(child);
+                }
+                target.removeChild(child);
             }
         }
 
@@ -854,6 +1582,7 @@ const overlayHTML = `<!DOCTYPE html>
             const msg = JSON.parse(event.data);
             if (msg.type === 'load') {
                 clearContainer(container);
+                clearGIFAssetsFor(container);
                 aspectCache.clear();
                 const rev = msg.rev || '';
                 msg.images.forEach(data => addInstance(container, data, false, rev));
@@ -861,22 +1590,30 @@ const overlayHTML = `<!DOCTYPE html>
                 addInstance(container, msg.image, true, msg.rev || '');
             } else if (msg.type === 'clear') {
                 clearContainer(container);
+                clearGIFAssetsFor(container);
             } else if (msg.type === 'saved-redraw') {
                 clearContainer(container);
+                clearGIFAssetsFor(container);
                 aspectCache.clear();
                 const rev = msg.rev || '';
                 msg.images.forEach(data => addInstance(container, data, false, rev));
             } else if (msg.type === 'preview-add') {
-                addInstance(previewContainer, msg.image, true);
+                addInstance(previewContainer, msg.image, true, msg.rev || '');
             } else if (msg.type === 'preview-clear') {
                 clearContainer(previewContainer);
+                clearGIFAssetsFor(previewContainer);
             } else if (msg.type === 'preview-load') {
                 clearContainer(previewContainer);
+                clearGIFAssetsFor(previewContainer);
+                aspectCache.clear();
                 const rev = msg.rev || '';
                 msg.images.forEach(data => addInstance(previewContainer, data, false, rev));
             } else if (msg.type === 'preview-redraw') {
                 clearContainer(previewContainer);
-                msg.images.forEach(data => addInstance(previewContainer, data, false));
+                clearGIFAssetsFor(previewContainer);
+                aspectCache.clear();
+                const rev = msg.rev || '';
+                msg.images.forEach(data => addInstance(previewContainer, data, false, rev));
             } else if (msg.type === 'preview-mode') {
                 if (msg.enabled) {
                     container.classList.add('hidden');

@@ -82,6 +82,7 @@ type App struct {
 	sizeMaxSlider      *widget.Slider
 	sizeMinLbl         *widget.Label
 	sizeMaxLbl         *widget.Label
+	clusterCheck       *widget.Check
 
 	// Update widgets
 	updateStatusLbl   *widget.Label

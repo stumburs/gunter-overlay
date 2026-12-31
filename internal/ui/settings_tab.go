@@ -139,10 +139,13 @@ func (a *App) loadSettingsFields() {
 		a.sizeMaxLbl.SetText(fmt.Sprintf("Size max: %.2fx", a.cfg.SizeVariationMax))
 	}
 
+	a.clusterCheck.SetChecked(a.cfg.ClusteringEnabled)
+
 	a.updateStatusIndicator()
 }
 
 func (a *App) saveSettings() error {
+	oldImageFile := a.cfg.ImageFile
 	a.cfg.ClientID = strings.TrimSpace(a.clientIDEntry.Text)
 	a.cfg.TargetChannel = strings.TrimSpace(a.channelEntry.Text)
 	a.cfg.RedeemName = strings.TrimSpace(a.redeemNameEntry.Text)
@@ -164,5 +167,11 @@ func (a *App) saveSettings() error {
 
 	a.overlayURLEntry.SetText(fmt.Sprintf("http://localhost:%d/", a.cfg.Port))
 
-	return config.Save(a.cfg)
+	if err := config.Save(a.cfg); err != nil {
+		return err
+	}
+	if oldImageFile != a.cfg.ImageFile {
+		a.overlay.BroadcastImageChanged()
+	}
+	return nil
 }

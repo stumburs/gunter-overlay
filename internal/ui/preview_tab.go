@@ -46,6 +46,13 @@ func (a *App) buildPreviewTab() fyne.CanvasObject {
 		_ = config.Save(a.cfg)
 	}
 
+	a.clusterCheck = widget.NewCheck("New algorithm", func(checked bool) {
+		a.cfg.ClusteringEnabled = checked
+		_ = config.Save(a.cfg)
+	})
+	newAlgorithmNote := widget.NewLabel("Note: All preview images and redeemed images must be cleared for the new algorithm to function properly.")
+	newAlgorithmNote.Wrapping = fyne.TextWrapWord
+
 	a.previewScaleLbl = widget.NewLabel("Scale: 1.00x")
 	a.previewScaleSlider = widget.NewSlider(0.25, 3.0)
 	a.previewScaleSlider.Value = 1.0
@@ -78,9 +85,11 @@ func (a *App) buildPreviewTab() fyne.CanvasObject {
 		a.cfg.PreviewScale = 1.0
 		a.cfg.SizeVariationMin = 0.7
 		a.cfg.SizeVariationMax = 1.3
+		a.cfg.ClusteringEnabled = true
 		a.previewScaleSlider.SetValue(1.0)
 		a.sizeMinSlider.SetValue(0.7)
 		a.sizeMaxSlider.SetValue(1.3)
+		a.clusterCheck.SetChecked(true)
 		a.overlay.RecalculateSavedSizes()
 		a.overlay.RecalculatePreviewSizes()
 		_ = config.Save(a.cfg)
@@ -96,6 +105,9 @@ func (a *App) buildPreviewTab() fyne.CanvasObject {
 		a.sizeMinSlider,
 		a.sizeMaxLbl,
 		a.sizeMaxSlider,
+		widget.NewSeparator(),
+		a.clusterCheck,
+		newAlgorithmNote,
 		widget.NewSeparator(),
 		a.previewScaleLbl,
 		a.previewScaleSlider,
