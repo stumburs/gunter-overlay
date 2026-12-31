@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -72,6 +75,21 @@ func CheckForUpdate(ctx context.Context, currentVersion string) (*UpdateInfo, er
 }
 
 func fetchReleases(ctx context.Context, currentVersion string) ([]githubRelease, error) {
+	releases, err := fetchReleasesAPI(ctx, currentVersion)
+	if err == nil && len(releases) > 0 {
+		return releases, nil
+	}
+	feedReleases, feedErr := fetchReleasesFeed(ctx, currentVersion)
+	if feedErr == nil && len(feedReleases) > 0 {
+		return feedReleases, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, feedErr
+}
+
+func fetchReleasesAPI(ctx context.Context, currentVersion string) ([]githubRelease, error) {
 	const perPage = 100
 	client := &http.Client{Timeout: 15 * time.Second}
 	var all []githubRelease
@@ -117,6 +135,106 @@ func fetchReleases(ctx context.Context, currentVersion string) ([]githubRelease,
 		}
 	}
 	return all, nil
+}
+
+var htmlTagPattern = regexp.MustCompile(`<[^>]*>`)
+
+func htmlReleaseNotesToText(content string) string {
+	text := strings.ReplaceAll(content, "\r\n", "\n")
+	text = regexp.MustCompile(`(?i)</(p|div|h[1-6]|li|tr)>`).ReplaceAllString(text, "\n")
+	text = regexp.MustCompile(`(?i)<li[^>]*>`).ReplaceAllString(text, "- ")
+	text = regexp.MustCompile(`(?i)<br\s*/?>`).ReplaceAllString(text, "\n")
+	text = htmlTagPattern.ReplaceAllString(text, "")
+	text = html.UnescapeString(text)
+
+	lines := strings.Split(text, "\n")
+	cleaned := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			cleaned = append(cleaned, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(cleaned, "\n"))
+}
+
+func fetchReleasesFeed(ctx context.Context, currentVersion string) ([]githubRelease, error) {
+	endpoint := fmt.Sprintf("https://github.com/%s/%s/releases.atom", GitHubOwner, GitHubRepo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/atom+xml")
+	req.Header.Set("User-Agent", "gunter-overlay/"+strings.TrimPrefix(currentVersion, "v"))
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("could not reach GitHub: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub releases feed returned %s", resp.Status)
+	}
+
+	var feed struct {
+		Entries []struct {
+			Link []struct {
+				Href string `xml:"href,attr"`
+				Rel  string `xml:"rel,attr"`
+			} `xml:"link"`
+			Content string `xml:"content"`
+		} `xml:"entry"`
+	}
+	if err := xml.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&feed); err != nil {
+		return nil, fmt.Errorf("invalid GitHub releases feed: %w", err)
+	}
+
+	releases := make([]githubRelease, 0, len(feed.Entries))
+	for _, entry := range feed.Entries {
+		htmlURL := ""
+		for _, link := range entry.Link {
+			if link.Href == "" {
+				continue
+			}
+			if link.Rel == "" || link.Rel == "alternate" || strings.Contains(link.Href, "/releases/tag/") {
+				htmlURL = link.Href
+				break
+			}
+		}
+		if htmlURL == "" {
+			continue
+		}
+		idx := strings.Index(htmlURL, "/releases/tag/")
+		if idx < 0 {
+			continue
+		}
+		tag, err := url.PathUnescape(htmlURL[idx+len("/releases/tag/"):])
+		if err != nil {
+			continue
+		}
+		tag = strings.Trim(tag, "/")
+		if tag == "" {
+			continue
+		}
+		escapedTag := url.PathEscape(tag)
+		base := fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/", GitHubOwner, GitHubRepo, escapedTag)
+		prerelease := strings.Contains(strings.TrimPrefix(tag, "v"), "-")
+		releases = append(releases, githubRelease{
+			TagName:    tag,
+			HTMLURL:    htmlURL,
+			Body:       htmlReleaseNotesToText(entry.Content),
+			Prerelease: prerelease,
+			Assets: []githubAsset{
+				{Name: releaseAssetName, BrowserDownloadURL: base + releaseAssetName},
+				{Name: checksumAssetName, BrowserDownloadURL: base + checksumAssetName},
+			},
+		})
+	}
+	if len(releases) == 0 {
+		return nil, fmt.Errorf("GitHub releases feed contained no releases")
+	}
+	return releases, nil
 }
 
 type parsedStableRelease struct {

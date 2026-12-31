@@ -61,6 +61,15 @@ func TestBuildUpdateInfoUpToDate(t *testing.T) {
 	}
 }
 
+func TestHTMLReleaseNotesToText(t *testing.T) {
+	content := `<h2>Changes</h2><ul><li>Fix &amp; improve updates</li><li>Second item</li></ul>`
+	got := htmlReleaseNotesToText(content)
+	want := "Changes\n- Fix & improve updates\n- Second item"
+	if got != want {
+		t.Fatalf("htmlReleaseNotesToText = %q, want %q", got, want)
+	}
+}
+
 func TestBuildUpdateInfoNoStableReleases(t *testing.T) {
 	releases := []githubRelease{
 		{TagName: "v0.0.9-rc.1", Prerelease: true},
